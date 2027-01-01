@@ -10,7 +10,7 @@
 >
 > - 光装一份 `SKILL.md` **做不到**运行中插话。本工具靠宿主提供的 hooks 在回合边界把插话注入模型上下文；`skills/breakin/SKILL.md` 只定义模型收到之后怎么做。
 > - **不能打断正在流式生成的 thinking / 文本。** 插话在边界生效：下一次工具调用之前（拦下该调用并说明原因）、一次工具返回之后（附加提示）、或模型准备结束回合时（阻止收尾并继续）。
-> - 目前已适配两个宿主：WorkBuddy 桌面版（5.13.2 / Windows 实测）与 Trae IDE / CLI（hook 管道与配置合并经单测与沙箱实测，**Trae 真实宿主待用户验证**，见 [`adapters/trae/README.md`](adapters/trae/README.md)）。适配层是独立的，见 [Roadmap](#roadmap)。
+> - 目前已适配三个宿主：WorkBuddy 桌面版（5.13.2 / Windows 实测）、Trae IDE / CLI（hook 管道与配置合并经单测与沙箱实测，**Trae 真实宿主待用户验证**，见 [`adapters/trae/README.md`](adapters/trae/README.md)）与 dsh / DeepSeek Harness（Cordis 插件 + 原生 steering，dsh CLI 0.3.0-rc.2 装载实测，**真实会话待用户验证**，见 [`adapters/dsh/README.md`](adapters/dsh/README.md)）。适配层是独立的，见 [Roadmap](#roadmap)。
 
 ## 目录
 
@@ -28,6 +28,8 @@ adapters/workbuddy/                      WorkBuddy 适配器（Windows / macOS /
   core.py hooks/ install.py  uninstall.py  templates/  tests/  README.md
 adapters/trae/                           Trae IDE / CLI 适配器（沙箱实测，真实宿主待验证）
   core.py hooks/ install.py  uninstall.py  tests/  README.md
+adapters/dsh/                            dsh / DeepSeek Harness Cordis 插件（CLI 装载实测，真实会话待验证）
+  package.json  cordis.patch.yml  index.js  core.mjs  tests/  README.md
 ```
 
 每个适配器的 `core.py` 是十几行的胶水：设置自己的默认数据目录并转发到 `interject_core.core`；`hooks/interject_hook.py` 同样只做胶水，事件分发全部在 `interject_core/hooklib.py`。
@@ -156,9 +158,13 @@ macOS / Linux 用 `~/.workbuddy/interrupt/app/bin/interject`，或任何平台�
 
 ### 计划适配器（尚未实现）
 
-#### dsh / DeepSeek Harness（规划中，`adapters/dsh/`）
+无。dsh 已实现，见下。
 
-dsh 的 Cordis waterfall 提供 `agent/pre-step` 与 `tools/pre-execute` 等可拦截事件，且有原生 steering：`agent.steer()` 可以把用户输入驱动回**正在进行的回合**，并在步间 drain steering 队列。因此 dsh 版可以在步间直接注入，不必依赖工具边界 deny，体验比 WorkBuddy 更接近「即时打断」。入口规划：热键弹窗 + CLI +（可选）dsh 侧命令。
+### dsh / DeepSeek Harness（已实现，真实会话待验证）
+
+dsh 的 Cordis waterfall 提供可拦截事件，且有原生 steering：`agent.steer()` 把输入驱动回**正在进行的回合**，在步间 drain steering 队列。dsh 版在 agent **运行中**的下一个 step 边界直接注入，不必依赖工具边界 deny，比 WorkBuddy 的注入点更早。适配器只 steer `status === 'running'` 的 agent（空闲时 steer 会替用户开新 turn），插话按会话隔离、消费即投递，与其余宿主同一套游标语义。
+
+安装：`dsh plugin --profile web add link:<仓库>/adapters/dsh`（或 `--patch` 挂载），写插话用 `python bin/interject.py --home ~/.dsh/interrupt add "…"`。已实测：`agent.steer` API 与事件签名核实自安装版 dsh-agent 0.3.0-rc.2 源码；`--patch` / `plugin add` / `--dump-config` 装载链路在 dsh CLI 0.3.0-rc.2 上跑通；20 个 Node 用例 + CLI `--home` 单测。**未实测**：真实凭据会话里 steer 到达模型（沙箱无凭据，headless 挂起等网络）。安装、验证步骤、已知推断见 [`adapters/dsh/README.md`](adapters/dsh/README.md)。
 
 ## 限制（如实）
 
@@ -212,12 +218,11 @@ python adapters/workbuddy/uninstall.py --purge  # 连收件箱、游标、日志
 不会。合并时保留其它所有键和 hooks；只认命令里含 `interject_hook.py` 的条目。卸载同样只删这些。
 
 **Q：怎么跑测试？**
-仓库根目录：`python -m unittest discover`（跑全部：interject_core + 两个适配器）。也可以只跑一个适配器：`python -m unittest discover -s adapters/workbuddy/tests -v`、`python -m unittest discover -s adapters/trae/tests -v`。全部用临时数据目录，不碰真实数据。
+仓库根目录：`python -m unittest discover`（跑全部：interject_core + 三个适配器的 Python 测试）。Node 侧（dsh 适配器）：`node --test adapters/dsh/tests/dsh.test.mjs adapters/dsh/tests/test_apply.mjs`。全部用临时数据目录，不碰真实数据。
 
 ## Roadmap
 
-- `adapters/dsh/`：DeepSeek Harness 插件适配（规划中，本仓库暂未包含，见「计划适配器」）。
-- 更多宿主适配：任何支持「工具前拦截 / 工具后附言 / 收尾拦截 / 用户输入」四类事件的 hooks 引擎都可以按 `adapters/workbuddy/` 的形状接入，模型侧协议（`skills/breakin/SKILL.md`）不需要改。
+- 更多宿主适配：任何支持「工具前拦截 / 工具后附言 / 收尾拦截 / 用户输入」四类事件的 hooks 引擎都可以按 `adapters/workbuddy/` 的形状接入；有原生 steering 的引擎（如 dsh）按 `adapters/dsh/` 的形状接入。模型侧协议（`skills/breakin/SKILL.md`）不需要改。
 
 ## English (short)
 
@@ -227,7 +232,7 @@ Honest scope:
 
 - A `SKILL.md` alone cannot do this. Delivery relies on host hooks (`PreToolUse` deny, `PostToolUse` additionalContext, `Stop` block, `UserPromptSubmit` keep, `SessionStart` daemon launcher).
 - It cannot interrupt a streaming response or in-progress thinking. Injections take effect at tool boundaries or before the agent ends its turn.
-- Two host adapters ship today: WorkBuddy desktop (tested on 5.13.2, Windows) and Trae IDE / CLI (hook pipeline, hooks.json merge and PowerShell commands are unit-tested and verified in a sandboxed end-to-end run; a real Trae host is still pending user verification, see `adapters/trae/README.md`). The daemon and popup are Windows-only; on other platforms or without tkinter, installation degrades gracefully to CLI-only. The hotkey daemon's foreground gate is parameterized per host (config.json `foreground_proc` / `foreground_title`).
+- Three host adapters ship today: WorkBuddy desktop (tested on 5.13.2, Windows), Trae IDE / CLI (hook pipeline, hooks.json merge and PowerShell commands are unit-tested and verified in a sandboxed end-to-end run; a real Trae host is still pending user verification, see `adapters/trae/README.md`), and dsh / DeepSeek Harness (a Cordis bundle delivering via native `agent.steer()` between steps; loading verified against dsh CLI 0.3.0-rc.2, live-session delivery pending user verification, see `adapters/dsh/README.md`). The daemon and popup are Windows-only; on other platforms or without tkinter, installation degrades gracefully to CLI-only. The hotkey daemon's foreground gate is parameterized per host (config.json `foreground_proc` / `foreground_title`).
 - Installing edits `~/.workbuddy/settings.json` (hooks key only, backed up first, fully reversible with `uninstall.py`) or Trae's `~/.trae/hooks.json` (CN edition: `~/.trae-cn/hooks.json`).
 
 Install: `python adapters/workbuddy/install.py`, restart WorkBuddy, then use the hotkey or `interject add "..."`. Design notes: [`docs/DESIGN.md`](docs/DESIGN.md). Tests: `python -m unittest discover -s adapters/workbuddy/tests -v`.

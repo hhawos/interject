@@ -12,6 +12,7 @@ Usage:
 """
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import sys
@@ -256,7 +257,7 @@ def pref(sid: str, st: dict, inbox: list[dict]) -> list[dict]:
     return core.pending_for(st, sid, inbox)
 
 
-USAGE = """interject - 给正在运行的 WorkBuddy agent 插话
+USAGE = """interject - 给正在运行的 agent 插话
 
   interject add "文本"          写入一条插话
   interject popup               打开一次性插话窗口（仅 Windows；无参数时默认走这条）
@@ -265,31 +266,67 @@ USAGE = """interject - 给正在运行的 WorkBuddy agent 插话
   interject list                列出收件箱与状态
   interject clear               清空待消费插话
   interject status              待消费数 / 热键 / 守护与弹窗进程 / events.log 尾部
+
+选项（放在子命令之前）：
+  --home 目录                   覆盖数据目录（等价于 INTERJECT_HOME；给无默认目录的
+                                宿主用，例如 dsh：interject --home ~/.dsh/interrupt add "…"）
 """
+
+
+def _split_home(argv: list[str]) -> tuple[str | None, list[str], int]:
+    """Extract --home DIR / --home=DIR before the subcommand. Returns (home, rest, exit_code)."""
+    home: str | None = None
+    rest: list[str] = []
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a in ("-h", "--help", "help") or not a.startswith("--"):
+            rest.extend(argv[i:])  # subcommand (or help) and everything after: untouched
+            break
+        if a == "--home":
+            if i + 1 >= len(argv):
+                _out("--home 需要一个目录参数")
+                return None, [], 2
+            home = argv[i + 1]
+            i += 2
+            continue
+        if a.startswith("--home="):
+            home = a[len("--home="):]
+            i += 1
+            continue
+        rest.append(a)  # unknown option: keep it, let main() reject it
+        i += 1
+    return home, rest, 0
 
 
 def main(argv: list[str]) -> int:
     _setup_stdout()
-    if len(argv) < 2:
+    args = argv[1:]
+    home, rest, code = _split_home(args)
+    if code:
+        return code
+    if home:
+        os.environ["INTERJECT_HOME"] = home
+    if not rest:
         return cmd_popup([])
-    if argv[1] in ("-h", "--help", "help"):
+    if rest[0] in ("-h", "--help", "help"):
         _out(USAGE)
         return 0
-    cmd, rest = argv[1], argv[2:]
+    cmd, sub = rest[0], rest[1:]
     if cmd == "add":
-        return cmd_add(rest)
+        return cmd_add(sub)
     if cmd == "popup":
-        return cmd_popup(rest)
+        return cmd_popup(sub)
     if cmd == "stop":
-        return cmd_stop(rest)
+        return cmd_stop(sub)
     if cmd == "daemon":
-        return cmd_daemon(rest)
+        return cmd_daemon(sub)
     if cmd == "list":
-        return cmd_list(rest)
+        return cmd_list(sub)
     if cmd == "clear":
-        return cmd_clear(rest)
+        return cmd_clear(sub)
     if cmd == "status":
-        return cmd_status(rest)
+        return cmd_status(sub)
     _out(f"未知命令: {cmd}\n")
     _out(USAGE)
     return 2

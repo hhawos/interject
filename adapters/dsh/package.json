@@ -1,0 +1,24 @@
+{
+  "name": "interject-dsh",
+  "version": "0.1.0",
+  "description": "interject adapter for DeepSeek Harness (dsh): deliver <user-interjection> text into a running agent via agent.steer() between steps",
+  "type": "module",
+  "main": "index.js",
+  "files": [
+    "index.js",
+    "core.mjs",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/hhawos/interject.git",
+    "directory": "adapters/dsh"
+  }
+}

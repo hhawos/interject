@@ -150,13 +150,13 @@ CLI 侧对应 `interject daemon start|stop|status`、`interject popup`（daemon 
 
 ### 宿主入口矩阵
 
-各宿主提供的事件点与 UI 限制不同，入口的可用时机也不同。WorkBuddy 与 Trae 已支持（Trae 待真实宿主验证）；dsh 为规划中的适配器（`adapters/dsh/`，尚未实现），下表如实标注验证状态。
+各宿主提供的事件点与 UI 限制不同，入口的可用时机也不同。WorkBuddy 与 Trae 已支持（Trae 待真实宿主验证）；dsh 已实现（`adapters/dsh/`，dsh CLI 0.3.0-rc.2 装载实测，真实会话 steer 待用户验证），下表如实标注验证状态。
 
 | 宿主 | 拦截点 / 注入机制 | UI 限制 | 状态 |
 | --- | --- | --- | --- |
 | WorkBuddy 桌面 5.13.2 | 工具边界：`PreToolUse` deny / `PostToolUse` additionalContext / `Stop` block；`UserPromptSubmit` block 用于 `/breakin` 空闲排队 | 回合进行中（聊天期间）禁用一切斜杠命令（toast「聊天期间无法使用 Breakin」），消息不提交、hook 不触发；这是 UI 层规则，hooks 绕不过。回合内唯一入口是热键弹窗（预热守护约 30ms） | 已支持（5.13.2 / Windows 实测） |
 | Trae IDE / CLI | hooks 体系同构（官方文档 docs.trae.cn 核实）：`SessionStart` / `UserPromptSubmit` / `PreToolUse` / `PostToolUse` / `Stop` / `Notification`；输出 `hookSpecificOutput.additionalContext`、`permissionDecision: deny`、`decision: block`，支持退出码 2。差异：全局 hooks 是 `~/.trae/hooks.json`（CN 版 `~/.trae-cn/hooks.json`）；**Stop 受 `loop_limit`（默认 5）限制**，连续阻断 5 次后跳过该 hook 组；Windows 下 hook 命令走 PowerShell（安装器生成 `$P='…'; if (-not (Test-Path $P)) { $P='python' }; & $P -S '…' 2>$null; exit 0`）；无 skill 目录，不安装 SKILL.md，注入文本自带协议。`/breakin` 用 `UserPromptSubmit` block 空闲排队，同 WorkBuddy | 回合内热键路径的可用性取决于 Trae 实际 UI，待实测；热键前台判定默认进程名 `Trae` / 标题 `trae`（config.json `foreground_proc` / `foreground_title`，推测值，弹窗不弹时按适配器 README 调整） | 已支持（协议/合并/命令构造单测 + 沙箱端到端实测；**真实 Trae 宿主待用户验证**） |
-| dsh / DeepSeek Harness | Cordis waterfall：`agent/pre-step`、`tools/pre-execute` 可拦截；原生 steering——`agent.steer()` 把输入驱动回正在进行的回合，步间 drain steering 队列，可在步间直接注入，不必依赖工具边界 deny | 无已知斜杠命令限制；入口规划为热键弹窗 + CLI +（可选）dsh 侧命令 | 规划 |
+| dsh / DeepSeek Harness | Cordis 插件轮询 + 原生 steering：`agent.steer()`（安装版 0.3.0-rc.2 源码核实）只对 `status === 'running'` 的 agent 调用，插话在**下一个 step 边界**被 drain 进模型——不依赖工具边界 deny，比工具边界更早生效。空闲 agent 绝不 steer（空闲时 steer 会直接开新 turn）；`dsh.bundle.patch` 组合树挂载 + `dsh plugin add` 装载实测 | 无已知斜杠命令限制；入口为 CLI（`interject --home ~/.dsh/interrupt add "…"`）+ 热键弹窗（需手动启动守护并把 config.json `foreground_proc` 指到 dsh 进程名，见适配器 README） | 已实现（API 源码核实 + CLI 装载实测 + 20 用例单测；**真实会话 steer 到达模型待用户验证**） |
 
 ## 4. 生命周期
 
