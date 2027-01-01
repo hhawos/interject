@@ -154,7 +154,7 @@ def handle_slash(args: str, quoted: bool, form: str, sid: str) -> None:
     key = "" if quoted else args.strip().lower()
 
     if key == "list":
-        pend = core.pending_all()
+        pend = core.pending_all(sid=sid)
         if pend:
             lines = [f"待消费插话 {len(pend)} 条（按时间升序）："]
             for m in pend[-10:]:
@@ -170,20 +170,20 @@ def handle_slash(args: str, quoted: bool, form: str, sid: str) -> None:
         return
 
     if key == "clear":
-        ids = core.void_pending()
+        ids = core.void_pending(sid=sid)
         log(event="hook.fired", hook_event="UserPromptSubmit", session_id=sid, outcome="slash_clear", count=len(ids))
         emit({"decision": "block", "reason": f"已清空 {len(ids)} 条待消费插话。" + ("" if ids else "\n" + slash_usage())})
         return
 
     if not args:
-        pend = core.pending_all()
+        pend = core.pending_all(sid=sid)
         reason = f"插话待消费 {len(pend)} 条。\n" + slash_usage()
         log(event="hook.fired", hook_event="UserPromptSubmit", session_id=sid, outcome="slash_status", count=len(pend))
         emit({"decision": "block", "reason": reason})
         return
 
-    entry = core.add_interjection(args, source="slash")
-    n = len(core.pending_all())
+    entry = core.add_interjection(args, source="slash", sid="" if sid == "unknown" else sid)
+    n = len(core.pending_all(sid=sid))
     reason = (
         f"已写入插话（id={entry['id']}，待消费 {n} 条），没有作为对话发给模型。\n"
         "它会在当前回合的下一个边界注入：下一次工具调用前、一次工具返回后、或回合收尾前。"
@@ -214,7 +214,7 @@ def handle(data: dict) -> None:
         inbox = core.load_inbox()
 
         if event == "UserPromptSubmit":
-            ids = [m["id"] for m in core.pending_all(st, inbox)]
+            ids = [m["id"] for m in core.pending_all(st, inbox, sid)]
             if ids:
                 st.setdefault("voided", []).extend(ids)
                 core.save_state(st)
@@ -232,6 +232,8 @@ def handle(data: dict) -> None:
             return
 
         ids = [m["id"] for m in pend]
+        if sid != "unknown":
+            core.claim_entries(ids, sid)
 
         if event == "PreToolUse":
             body = build_body(pend, where_pre(tool))

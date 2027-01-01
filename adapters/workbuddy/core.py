@@ -2,8 +2,8 @@
 
 Data dir: ~/.workbuddy/interrupt (override with the INTERJECT_HOME env var).
 Layout:
-  inbox.jsonl   append-only user interjections  {"id","ts","text","source"}
-  cursor.json   per-session consumed ids + globally voided ids
+  inbox.jsonl   append-only user interjections  {"id","ts","text","source","sid"}
+  cursor.json   per-session consumed ids + globally voided / deleted ids
   config.json   {"hotkey": "ctrl+alt+i"}
   events.log    jsonl audit trail (hook / cli / widget)
   app/          installed runtime copy (core.py, hooks/, bin/, widget/)
@@ -28,6 +28,7 @@ POPUP_MUTEX_PREFIX = "Local\\interject_popup_"
 MAX_INBOX = 1000
 MAX_EVENT_BYTES = 512 * 1024
 MAX_KEEP_IDS = 800
+SESSION_FRESH_S = 120.0
 
 
 def data_dir() -> Path:
@@ -158,35 +159,65 @@ def load_inbox() -> list[dict]:
         if mid in seen:
             continue
         seen.add(mid)
+        sid = obj.get("sid")
         out.append({
             "id": mid,
             "ts": float(obj.get("ts") or 0.0),
             "text": text,
             "source": obj.get("source") if isinstance(obj.get("source"), str) else "unknown",
+            "sid": sid.strip() if isinstance(sid, str) and sid.strip() else "",
         })
     out.sort(key=lambda m: (m["ts"], m["id"]))
     return out
 
 
-def new_entry(text: str, source: str, ts: float | None = None) -> dict:
+def new_entry(text: str, source: str, ts: float | None = None, sid: str | None = None) -> dict:
     return {
         "id": uuid.uuid4().hex[:12],
         "ts": time.time() if ts is None else ts,
         "text": text,
         "source": source,
+        "sid": sid.strip() if isinstance(sid, str) and sid.strip() else "",
     }
 
 
-def add_interjection(text: str, source: str = "cli") -> dict:
+def add_interjection(text: str, source: str = "cli", sid: str | None = None) -> dict:
     text = text.strip()
     if not text:
         raise ValueError("empty interjection text")
-    entry = new_entry(text, source)
+    entry = new_entry(text, source, sid=sid)
     path = data_dir() / INBOX
     _append_line(path, json.dumps(entry, ensure_ascii=False))
     _trim_inbox(path)
-    log_event({"event": "inbox.add", "id": entry["id"], "source": source, "len": len(text)})
+    log_event({"event": "inbox.add", "id": entry["id"], "source": source, "sid": entry["sid"], "len": len(text)})
     return entry
+
+
+def claim_entries(ids: list[str], sid: str) -> list[str]:
+    """Bind unassigned inbox rows to `sid`. Returns the ids actually claimed."""
+    if not sid or not ids:
+        return []
+    want = set(ids)
+    path = data_dir() / INBOX
+    try:
+        lines = [ln for ln in path.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+    except OSError:
+        return []
+    claimed: list[str] = []
+    out: list[str] = []
+    for ln in lines:
+        try:
+            obj = json.loads(ln)
+        except ValueError:
+            out.append(ln)
+            continue
+        if isinstance(obj, dict) and obj.get("id") in want and not obj.get("sid"):
+            obj["sid"] = sid
+            claimed.append(obj["id"])
+        out.append(json.dumps(obj, ensure_ascii=False))
+    if claimed:
+        _atomic_write(path, "\n".join(out) + "\n")
+    return claimed
 
 
 def _trim_inbox(path: Path) -> None:
@@ -203,7 +234,7 @@ def _trim_inbox(path: Path) -> None:
 # ----------------------------------------------------------------- state
 
 def default_state() -> dict:
-    return {"version": 1, "voided": [], "sessions": {}}
+    return {"version": 1, "voided": [], "deleted": [], "sessions": {}}
 
 
 def load_state() -> dict:
@@ -218,6 +249,9 @@ def load_state() -> dict:
     voided = obj.get("voided")
     if isinstance(voided, list):
         st["voided"] = [x for x in voided if isinstance(x, str)]
+    deleted = obj.get("deleted")
+    if isinstance(deleted, list):
+        st["deleted"] = [x for x in deleted if isinstance(x, str)]
     sessions = obj.get("sessions")
     if isinstance(sessions, dict):
         for sid, rec in sessions.items():
@@ -233,6 +267,7 @@ def load_state() -> dict:
 
 def save_state(st: dict) -> None:
     st["voided"] = st.get("voided", [])[-MAX_KEEP_IDS:]
+    st["deleted"] = st.get("deleted", [])[-MAX_KEEP_IDS:]
     sessions = st.get("sessions", {})
     for sid, rec in sessions.items():
         rec["consumed"] = rec.get("consumed", [])[-MAX_KEEP_IDS:]
@@ -246,26 +281,57 @@ def consumed_set(st: dict, sid: str) -> set[str]:
     return set(st.get("sessions", {}).get(sid, {}).get("consumed", []))
 
 
+def owner_session(entry: dict, st: dict) -> str | None:
+    """Which session owns one entry: entry.sid, else the session that consumed it, else None."""
+    sid = entry.get("sid")
+    if isinstance(sid, str) and sid.strip():
+        return sid.strip()
+    mid = entry.get("id")
+    sessions = st.get("sessions", {})
+    if isinstance(sessions, dict):
+        for sid, rec in sorted(sessions.items(),
+                               key=lambda kv: (float(kv[1].get("updated", 0.0) or 0.0), kv[0]), reverse=True):
+            if isinstance(rec, dict) and mid in rec.get("consumed", []):
+                return sid
+    return None
+
+
+def voided_set(st: dict) -> set[str]:
+    return set(st.get("voided", [])) | set(st.get("deleted", []))
+
+
 def pending_for(st: dict, sid: str, inbox: list[dict] | None = None) -> list[dict]:
-    """Entries not voided and not yet consumed by this session.
-
-    No cursor for sid -> every non-voided entry counts as pending (first injection).
-    """
+    """Entries owned by `sid` or unassigned, not voided/deleted and not consumed by `sid`."""
     inbox = load_inbox() if inbox is None else inbox
-    voided = set(st.get("voided", []))
+    voided = voided_set(st)
     consumed = consumed_set(st, sid)
-    return [m for m in inbox if m["id"] not in voided and m["id"] not in consumed]
+    return [m for m in inbox
+            if m["id"] not in voided and m["id"] not in consumed
+            and owner_session(m, st) in (None, sid)]
 
 
-def pending_all(st: dict | None = None, inbox: list[dict] | None = None) -> list[dict]:
-    """Entries pending for every session: not voided and not consumed by any session."""
+def pending_all(st: dict | None = None, inbox: list[dict] | None = None, sid: str | None = None) -> list[dict]:
+    """Entries pending for one session (inferred from events.log when sid is omitted)."""
     st = load_state() if st is None else st
     inbox = load_inbox() if inbox is None else inbox
-    voided = set(st.get("voided", []))
-    consumed_any: set[str] = set()
-    for rec in st.get("sessions", {}).values():
-        consumed_any.update(rec.get("consumed", []))
-    return [m for m in inbox if m["id"] not in voided and m["id"] not in consumed_any]
+    if sid is None:
+        sid = current_session_id()
+    return pending_for(st, sid, inbox)
+
+
+def current_session_id(events: list[dict] | None = None, max_age: float = SESSION_FRESH_S) -> str:
+    """Most recent session_id from events.log, only when active within max_age seconds."""
+    events = read_events(200) if events is None else events
+    now = time.time()
+    for ev in reversed(events):
+        sid = ev.get("session_id")
+        if not isinstance(sid, str) or not sid.strip() or sid.strip() == "unknown":
+            continue
+        ts = ev.get("ts_epoch")
+        if not isinstance(ts, (int, float)) or now - float(ts) > max_age:
+            return ""
+        return sid.strip()
+    return ""
 
 
 def mark_consumed(st: dict, sid: str, ids: list[str]) -> None:
@@ -280,12 +346,12 @@ def mark_consumed(st: dict, sid: str, ids: list[str]) -> None:
     rec["updated"] = time.time()
 
 
-def void_pending() -> list[str]:
-    """Void every entry that is still pending anywhere. Returns voided ids."""
+def void_pending(sid: str | None = None) -> list[str]:
+    """Void entries claimable by `sid` (or the active session). Returns voided ids."""
     with FileLock(lock_path(), timeout=1.0) as lk:
         st = load_state()
         inbox = load_inbox()
-        ids = [m["id"] for m in pending_all(st, inbox)]
+        ids = [m["id"] for m in pending_all(st, inbox, sid)]
         if ids:
             st.setdefault("voided", []).extend(ids)
             save_state(st)

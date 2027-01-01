@@ -569,7 +569,8 @@ def install_runtime() -> dict:
     d = data_root()
     d.mkdir(parents=True, exist_ok=True)
     for name, content in (("inbox.jsonl", ""), ("events.log", ""),
-                          ("cursor.json", json.dumps({"version": 1, "voided": [], "sessions": {}}, ensure_ascii=False, indent=1))):
+                          ("cursor.json", json.dumps({"version": 1, "voided": [], "deleted": [], "sessions": {}},
+                                                     ensure_ascii=False, indent=1))):
         p = d / name
         if not p.exists():
             p.write_text(content, encoding="utf-8", newline="\n")

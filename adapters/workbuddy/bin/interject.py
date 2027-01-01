@@ -41,8 +41,8 @@ def _setup_stdout() -> None:
         pass
 
 
-def pending_all() -> list[dict]:
-    return core.pending_all()
+def pending_all(sid: str | None = None) -> list[dict]:
+    return core.pending_all(sid=sid)
 
 
 def cmd_add(args: list[str]) -> int:
@@ -56,8 +56,9 @@ def cmd_add(args: list[str]) -> int:
     if not text:
         _out("用法: interject add \"要插话的内容\"")
         return 2
-    entry = core.add_interjection(text, source="cli")
-    n = len(pending_all())
+    sid = core.current_session_id()
+    entry = core.add_interjection(text, source="cli", sid=sid)
+    n = len(pending_all(sid))
     _out(f"已写入插话 id={entry['id']} 当前待消费 {n} 条")
     return 0
 
@@ -123,7 +124,8 @@ def cmd_stop(_args: list[str]) -> int:
 def cmd_list(_args: list[str]) -> int:
     st = core.load_state()
     inbox = core.load_inbox()
-    voided = set(st.get("voided", []))
+    voided = core.voided_set(st)
+    deleted = set(st.get("deleted", []))
     consumed_any: set[str] = set()
     for rec in st.get("sessions", {}).values():
         consumed_any.update(rec.get("consumed", []))
@@ -132,7 +134,9 @@ def cmd_list(_args: list[str]) -> int:
         return 0
     _out(f"收件箱 {len(inbox)} 条（最多保留 {core.MAX_INBOX} 条）:")
     for m in inbox:
-        if m["id"] in voided:
+        if m["id"] in deleted:
+            state = "deleted"
+        elif m["id"] in voided:
             state = "voided"
         elif m["id"] in consumed_any:
             state = "consumed"

@@ -7,9 +7,10 @@ property), run `interject popup`, or run start_widget.vbs. The process:
   1. takes the single-instance mutex (second launch just logs and exits),
   2. shows a small always-on-top panel: a scrollable list of recent
      interjections on top, the original input box below,
-  3. each row shows `[source|status] time summary`; consumed and voided rows
-     are struck through and greyed out; `×` voids one row (cursor.json only,
-     inbox.jsonl history is kept) and refreshes the list without closing,
+  3. each row shows `[source|status] time summary` for the current session;
+     consumed and voided rows are struck through and greyed out; `×` removes
+     one row from the list and globally voids it (cursor.json only, inbox.jsonl
+     history is kept) and refreshes the list without closing,
   4. Enter  -> append the text to inbox.jsonl (source="hotkey") and exit at once,
      Esc    -> exit without writing.
 
@@ -76,15 +77,11 @@ def widget_log(rec: dict) -> None:
 
 
 def pending_count() -> int:
-    """Entries still waiting to be delivered to some session (best effort, 0 on errors)."""
+    """Entries still waiting for the active session (best effort, 0 on errors)."""
     try:
         st = core.load_state()
         inbox = core.load_inbox()
-        voided = set(st.get("voided", []))
-        consumed_any: set[str] = set()
-        for rec in st.get("sessions", {}).values():
-            consumed_any.update(rec.get("consumed", []))
-        return sum(1 for m in inbox if m["id"] not in voided and m["id"] not in consumed_any)
+        return len(core.pending_for(st, current_session(), inbox))
     except Exception:
         return 0
 
@@ -113,30 +110,25 @@ def row_font(struck: bool) -> tuple:
 
 
 def current_session(events: list[dict] | None = None, st: dict | None = None) -> str:
-    """Most recently active session_id from events.log, falling back to cursor.json."""
-    events = core.read_events(200) if events is None else events
-    for ev in reversed(events):
-        sid = ev.get("session_id")
-        if isinstance(sid, str) and sid.strip() and sid.strip() != "unknown":
-            return sid.strip()
-    st = core.load_state() if st is None else st
-    sessions = st.get("sessions", {})
-    if isinstance(sessions, dict) and sessions:
-        return max(sessions, key=lambda k: float(sessions[k].get("updated", 0.0) or 0.0))
-    return ""
+    """Active session_id from events.log, only when the agent was active recently."""
+    return core.current_session_id(events=events)
 
 
 def build_views(inbox: list[dict], st: dict, sid: str) -> list[dict]:
-    """Pure: classify every inbox entry for one session into an EntryView row.
+    """Classify entries owned by `sid` or unassigned into EntryView rows.
 
+    Deleted entries and entries owned by another session are excluded.
     EntryView = {"id","ts","source","status","struck","label","summary","time","display"}.
     status is "voided" > "consumed" > "pending"; struck is True unless pending.
     """
-    voided = set(st.get("voided", []))
+    voided = core.voided_set(st)
+    deleted = set(st.get("deleted", []))
     consumed = core.consumed_set(st, sid) if sid else set()
     views: list[dict] = []
     for m in sorted(inbox, key=lambda x: (x["ts"], x["id"])):
         mid = m["id"]
+        if mid in deleted or core.owner_session(m, st) not in (None, sid):
+            continue
         if mid in voided:
             status = "voided"
         elif mid in consumed:
@@ -184,25 +176,29 @@ def submit(text: str) -> dict | None:
     text = (text or "").strip()
     if not text:
         return None
-    entry = core.add_interjection(text, source="hotkey")
-    widget_log({"event": "popup.submit", "id": entry["id"], "chars": len(text)})
+    entry = core.add_interjection(text, source="hotkey", sid=current_session())
+    widget_log({"event": "popup.submit", "id": entry["id"], "sid": entry["sid"], "chars": len(text)})
     return entry
 
 
 def delete_entry(mid: str) -> bool:
-    """Void one id in cursor.json (atomic write). Idempotent; inbox history is untouched."""
+    """Remove one id from the list and void it globally (atomic write). Idempotent."""
     mid = str(mid or "").strip()
     if not mid:
         return False
     with core.FileLock(core.lock_path(), timeout=0.6):
         st = core.load_state()
-        voided = list(st.get("voided", []))
-        if mid in voided:
+        deleted = list(st.get("deleted", []))
+        if mid in deleted:
             return False
-        voided.append(mid)
+        voided = list(st.get("voided", []))
+        if mid not in voided:
+            voided.append(mid)
+        deleted.append(mid)
         st["voided"] = voided
+        st["deleted"] = deleted
         core.save_state(st)
-    widget_log({"event": "popup.delete", "id": mid})
+    widget_log({"event": "popup.delete", "id": mid, "added": True})
     return True
 
 
@@ -437,24 +433,23 @@ def main(platform_name: str | None = None) -> int:
         probe = os.environ.get("INTERJECT_POPUP_TEST_ENTER")  # test seam: simulate typing + Enter
         del_probe = os.environ.get("INTERJECT_POPUP_TEST_DELETE")  # test seam: click `×` on one id
         if probe or del_probe:
+            def _render_rows():
+                rows = [
+                    {"id": r["view"]["id"], "display": r["label"].cget("text"),
+                     "font": str(r["label"].cget("font")), "fg": r["label"].cget("fg"),
+                     "status": r["view"]["status"], "struck": r["view"]["struck"]}
+                    for r in panel.rows
+                ]
+                widget_log({"event": "popup.list.render", "count": len(rows), "rows": rows})
+
             def _probe():
                 if panel is not None:
-                    widget_log({"event": "popup.list.render", "rows": [
-                        {"id": r["view"]["id"], "display": r["label"].cget("text"),
-                         "font": str(r["label"].cget("font")), "fg": r["label"].cget("fg"),
-                         "status": r["view"]["status"], "struck": r["view"]["struck"]}
-                        for r in panel.rows
-                    ]})
+                    _render_rows()
                 if del_probe and panel is not None:
                     for r in panel.rows:
                         if r["view"]["id"] == del_probe:
                             r["delete"].invoke()
-                            widget_log({"event": "popup.list.render", "rows": [
-                                {"id": r2["view"]["id"], "display": r2["label"].cget("text"),
-                                 "font": str(r2["label"].cget("font")), "fg": r2["label"].cget("fg"),
-                                 "status": r2["view"]["status"], "struck": r2["view"]["struck"]}
-                                for r2 in panel.rows
-                            ]})
+                            _render_rows()
                             break
                 if probe:
                     entry.insert(0, probe)

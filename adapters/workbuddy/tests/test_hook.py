@@ -62,6 +62,9 @@ class HookTestBase(unittest.TestCase):
     def state(self) -> dict:
         return json.loads((self.home / "cursor.json").read_text(encoding="utf-8"))
 
+    def inbox_rows(self) -> list[dict]:
+        return [json.loads(x) for x in (self.home / "inbox.jsonl").read_text(encoding="utf-8").splitlines() if x.strip()]
+
     def events(self) -> list[dict]:
         p = self.home / "events.log"
         if not p.exists():
@@ -115,13 +118,13 @@ class TestPreToolUse(HookTestBase):
         fired = [e for e in self.events() if e.get("event") == "hook.fired"]
         self.assertEqual([e["outcome"] for e in fired], ["deny", "none", "none"])
 
-    def test_new_session_gets_pending_again(self):
-        self.add("给 A 的插话")
+    def test_new_session_does_not_see_old_session_entry(self):
+        e = self.add("给 A 的插话")
         out_a = self.hook("PreToolUse", tool_name="Bash", session_id="sess-A")
         self.assertIsNotNone(out_a)
+        self.assertEqual(self.inbox_rows()[-1]["sid"], "sess-A")
         out_b = self.hook("PreToolUse", tool_name="Bash", session_id="sess-B")
-        self.assertIsNotNone(out_b, "游标按会话隔离：B 会话没见过这条，应再次注入")
-        self.assertIn("给 A 的插话", out_b["hookSpecificOutput"]["permissionDecisionReason"])
+        self.assertIsNone(out_b, "A 会话消费过的插话不再注入 B 会话")
         self.assertIsNone(self.hook("PreToolUse", tool_name="Bash", session_id="sess-A"))
 
     def test_multiple_in_order(self):
@@ -343,6 +346,60 @@ class TestSlashInterrupt(HookTestBase):
         self.assertEqual(len(self.inbox()), 5)
 
 
+class TestSessionScoping(HookTestBase):
+    """Interjections belong to one session; other sessions never see them."""
+
+    def slash(self, text: str, sid: str):
+        return self.hook("UserPromptSubmit", prompt=f"/interrupt {text}", session_id=sid)
+
+    def test_two_sessions_are_invisible_to_each_other(self):
+        self.slash("只给 A", "sess-A")
+        self.slash("只给 B", "sess-B")
+        self.assertEqual(self.inbox_rows()[-1]["sid"], "sess-B")
+        out_a = self.hook("PreToolUse", tool_name="Bash", session_id="sess-A")
+        self.assertIn("只给 A", out_a["hookSpecificOutput"]["permissionDecisionReason"])
+        self.assertNotIn("只给 B", out_a["hookSpecificOutput"]["permissionDecisionReason"])
+        out_b = self.hook("PreToolUse", tool_name="Bash", session_id="sess-B")
+        self.assertIn("只给 B", out_b["hookSpecificOutput"]["permissionDecisionReason"])
+        self.assertNotIn("只给 A", out_b["hookSpecificOutput"]["permissionDecisionReason"])
+        self.assertIsNone(self.hook("PreToolUse", tool_name="Bash", session_id="sess-C"))
+
+    def test_unassigned_entry_claimed_by_first_hook(self):
+        row = {"id": "legacy1", "ts": time.time(), "text": "旧格式无 sid", "source": "cli"}
+        (self.home / "inbox.jsonl").write_text(json.dumps(row, ensure_ascii=False) + "\n", encoding="utf-8")
+        out = self.hook("PreToolUse", tool_name="Bash", session_id="sess-A")
+        self.assertIsNotNone(out)
+        self.assertEqual(self.inbox_rows()[0]["sid"], "sess-A")
+        self.assertIsNone(self.hook("PreToolUse", tool_name="Bash", session_id="sess-B"))
+
+    def test_user_prompt_submit_does_not_void_other_session(self):
+        a = self.slash("A 的插话", "sess-A")
+        b = self.slash("B 的插话", "sess-B")
+        self.assertEqual(a["decision"], "block")
+        self.assertEqual(b["decision"], "block")
+        self.assertIsNone(self.hook("UserPromptSubmit", prompt="B 自己说话", session_id="sess-B"))
+        rows = self.inbox_rows()
+        self.assertEqual(set(self.state()["voided"]), {rows[-1]["id"]})
+        self.assertNotIn(rows[0]["id"], self.state()["voided"])
+        out_a = self.hook("PreToolUse", tool_name="Bash", session_id="sess-A")
+        self.assertIn("A 的插话", out_a["hookSpecificOutput"]["permissionDecisionReason"])
+
+    def test_slash_status_list_and_clear_are_per_session(self):
+        self.slash("A 的插话", "sess-A")
+        status_b = self.hook("UserPromptSubmit", prompt="/interrupt", session_id="sess-B")
+        self.assertIn("待消费 0 条", status_b["reason"])
+        list_b = self.hook("UserPromptSubmit", prompt="/interrupt list", session_id="sess-B")
+        self.assertIn("没有待消费插话", list_b["reason"])
+        clear_b = self.hook("UserPromptSubmit", prompt="/interrupt clear", session_id="sess-B")
+        self.assertIn("已清空 0 条", clear_b["reason"])
+        self.assertEqual(self.state()["voided"], [])
+        status_a = self.hook("UserPromptSubmit", prompt="/interrupt", session_id="sess-A")
+        self.assertIn("待消费 1 条", status_a["reason"])
+        clear_a = self.hook("UserPromptSubmit", prompt="/interrupt clear", session_id="sess-A")
+        self.assertIn("已清空 1 条", clear_a["reason"])
+        self.assertEqual(self.state()["voided"], [self.inbox_rows()[0]["id"]])
+
+
 class TestBadInput(HookTestBase):
     def test_malformed_inputs_never_fail(self):
         cases = [b"", b"   \n", b"not json", b"[]", b"null", b'{"hook_event_name": 123}', b"\xff\xfe\x00bad"]
@@ -402,6 +459,16 @@ class TestCli(HookTestBase):
         self.cli("add", "来自 CLI 的插话")
         out = self.hook("PreToolUse", tool_name="Bash")
         self.assertIn("来自 CLI 的插话", out["hookSpecificOutput"]["permissionDecisionReason"])
+
+    def test_add_attaches_sid_only_for_recent_activity(self):
+        fresh = {"ts": "now", "ts_epoch": time.time(), "event": "hook.fired", "session_id": "sess-active"}
+        (self.home / "events.log").write_text(json.dumps(fresh) + "\n", encoding="utf-8")
+        self.cli("add", "活跃会话插话")
+        self.assertEqual(self.inbox_rows()[-1]["sid"], "sess-active")
+        stale = {"ts": "old", "ts_epoch": time.time() - 300, "event": "hook.fired", "session_id": "sess-old"}
+        (self.home / "events.log").write_text(json.dumps(stale) + "\n", encoding="utf-8")
+        self.cli("add", "空闲时插话")
+        self.assertEqual(self.inbox_rows()[-1]["sid"], "")
 
 
 class TestSettingsMerge(unittest.TestCase):

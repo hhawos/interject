@@ -27,8 +27,8 @@ adapters/workbuddy/
 ~/.workbuddy/interrupt/
   app/  core.py  hooks/interject_hook.py  bin/interject.py  bin/interject.cmd
         widget/hotkey_popup.pyw  widget/start_widget.vbs  README.md
-  inbox.jsonl   插话收件箱（追加写）
-  cursor.json   每会话已消费 id + 全局作废 id
+  inbox.jsonl   插话收件箱（追加写，每行带归属 sid）
+  cursor.json   每会话已消费 id + 全局作废 id + 手动删除 id
   config.json   {"hotkey": "ctrl+alt+i"}
   events.log    hook / CLI 事件日志（hook.fired 为主）
   widget.log    弹窗日志（启动 / 写入 / 退出 / 单实例拦截）
@@ -92,14 +92,14 @@ hook 引擎在 Windows 上用 Git Bash 执行命令（`bash.exe -c "<command>"`�
   → wscript.exe "<app>\widget\start_widget.vbs"   （窗口样式 7，无黑框）
   → start_widget.vbs: WshShell.Run pythonw.exe "<app>\widget\hotkey_popup.pyw", 0, False，随即结束
   → hotkey_popup.pyw: 抢单实例互斥量 → 显示置顶面板（居中偏下，自动聚焦）
-        上方：最近 7 条插话列表 [来源|状态] 时间 摘要（已消费 / 已作废加删除线并灰显）
-        右侧 ×：把该 id 写进 cursor.json 的 voided，记 popup.delete，刷新列表，弹窗保持打开
-        下方：原输入框（显示「待消费 N 条」）
-        Enter → core.add_interjection(text, source="hotkey") 写入 inbox.jsonl → 进程立即退出
+        上方：当前会话最近 7 条插话列表 [来源|状态] 时间 摘要（已消费 / 自动作废加删除线并灰显）
+        右侧 ×：从列表移除该条，并把 id 写进 cursor.json 的 deleted 与 voided，记 popup.delete，弹窗保持打开
+        下方：原输入框（显示当前会话「待消费 N 条」）
+        Enter → core.add_interjection(text, source="hotkey", sid=当前会话) 写入 inbox.jsonl → 进程立即退出
         Esc   → 不写，直接退出
 ```
 
-- 列表数据来源：`inbox.jsonl` + `cursor.json`，当前会话从 `events.log` / `cursor.json` 的最近活动 `session_id` 推断；只读分类，改动现有消费语义。手动删除只往 `voided` 追加 id（复用 `core.FileLock` + `core.save_state` 原子写），不抹掉 `inbox.jsonl` 的历史行，重复点同一个 `×` 幂等；删除后 hook 不再注入它。缺 tkinter 或列表 UI 创建失败时降级为只有输入框，不卡死。
+- 列表数据来源：`inbox.jsonl` + `cursor.json`，按会话隔离，新对话不显示旧对话历史。当前会话只认 `events.log` 最近一条带 `session_id` 且距今不超过 120 秒的事件，否则留空未归属，由下一次 hook 首次看到时认领。列表只显示归属当前会话或未归属的条目，排除 `deleted`；状态分类 `voided > consumed > pending`，已消费与自动作废的条目加删除线并灰显。点 `×` 调用 `delete_entry`，同时写 `deleted` 和 `voided`（`core.FileLock` + `core.save_state` 原子写），刷新列表后该行立即消失；`inbox.jsonl` 历史保留，重复点幂等，hook 不再注入它。缺 tkinter 或列表 UI 创建失败时降级为只有输入框，不卡死。
 - 单实例：`Local\interject_popup_<数据目录哈希>` 命名互斥量。已有弹窗开着时，新进程写一条 `popup.already_running` 到 `widget.log`、尝试把已有窗口置前，然后自己退出（退出码 0）；不会双开。
 - 退出时删掉自己的 `widget.pid`；stale pid 文件（进程已死）不阻塞下次启动，`stop` 只按仍存活的 python 进程处理它。
 - `interject popup`：脱离当前 shell 起一次弹窗（`DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW`，stdio 全接 NUL），命令立即返回；已有弹窗则提示「插话窗口已经打开」并返回 0。
@@ -128,12 +128,12 @@ rem Windows
 
 任何平台都可以直接跑 `python ~/.workbuddy/interrupt/app/bin/interject.py <命令>`。
 
-- `add`：写入一条（source=cli）；不带参数时读 stdin（`echo 文本 | interject add`）。
+- `add`：写入一条（source=cli，活跃会话内带 `sid`，空闲时留空待 hook 认领）；不带参数时读 stdin（`echo 文本 | interject add`）。
 - `popup`：起一次弹窗后立即返回（仅 Windows；无参数运行 `interject` 时默认走这条）。非 Windows 明确报「仅 Windows」并返回非 0。
 - `stop`：关掉当前开着的弹窗，幂等。
-- `list`：每条标 `PENDING` / `consumed` / `voided`，末尾给待消费合计。
-- `clear`：把所有待消费插话标为作废（历史保留）。
-- `status`：待消费数、每会话未消费数、热键配置、弹窗是否在跑（互斥量 + pid）、`widget.log` 尾部 3 行、`events.log` 最后 10 行。
+- `list`：每条标 `PENDING` / `consumed` / `voided` / `deleted`，末尾给当前会话待消费合计。
+- `clear`：把当前会话可认领的待消费插话标为作废（历史保留）。
+- `status`：当前会话待消费数、每会话未消费数、热键配置、弹窗是否在跑（互斥量 + pid）、`widget.log` 尾部 3 行、`events.log` 最后 10 行。
 
 ## 对话框命令 `/interrupt`
 
@@ -144,8 +144,8 @@ rem Windows
 | `/interrupt 内容` | 写一条插话（`source="slash"`）进 `inbox.jsonl`；`{"decision":"block","reason":"已写入插话（id=…）…"}` | 否，整条 prompt 被拦下 |
 | `/interrupt`（空，或只有空白） | `{"decision":"block","reason":"插话待消费 N 条。\n用法…"}` | 否 |
 | `/interrupt list` | `block`，reason 列出待消费条目与 id | 否 |
-| `/interrupt clear` | `block`，把待消费全部作废，reason 报清掉几条 | 否 |
-| 其它任意 prompt | 无输出（和以前一样把残留插话作废） | 是，正常对话 |
+| `/interrupt clear` | `block`，把当前会话可认领的待消费作废，reason 报清掉几条 | 否 |
+| 其它任意 prompt | 无输出（把当前会话可认领的残留插话作废） | 是，正常对话 |
 
 - 写插话**不会**作废已有待消费插话（用户不是在发新消息）；之后下一个边界（`PreToolUse` / `PostToolUse` / `Stop`）照常投递，注入文本里 `source="slash"`。
 - 内容两端成对的引号（`"…"`、`'…'`、`“…”`）会去掉；引号包起来的 `"list"` / `"clear"` 当正文，不当子命令。支持多行。`/interruptx`、`/interrupt-other`、句中出现 `/interrupt` 都按普通 prompt 处理。
@@ -160,11 +160,11 @@ rem Windows
 | `PreToolUse` | `*` | `{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"<插话全文+指令>"}}` | 前移 |
 | `PostToolUse` | `*` | `{"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":"<插话全文+指令>"}}` | 前移 |
 | `Stop` | 无 | `{"decision":"block","reason":"<插话全文+指令>"}` | 前移 |
-| `UserPromptSubmit` | 无 | prompt 是 `/interrupt …`（原始或技能展开形态）→ `{"decision":"block","reason":"…"}`，按子命令写收件箱 / 报状态 / 列表 / 清空；否则无输出，把当时所有待消费插话标为作废 | 仅普通 prompt 作废 |
+| `UserPromptSubmit` | 无 | prompt 是 `/interrupt …`（原始或技能展开形态）→ `{"decision":"block","reason":"…"}`，按子命令写收件箱 / 报状态 / 列表 / 清空；否则无输出，把当前会话可认领的待消费插话标为作废 | 仅普通 prompt 作废 |
 
 - 无插话时：无输出、退出码 0。
 - 注入文本形如 `<user-interjection ts="2026-01-01T12:00:00+08:00" source="hotkey">用户在你执行 Edit 之前插话（最高优先级，立即照做）：别改测试文件</user-interjection>` 后跟一句明确指令；多条按时间升序各包一层。
-- 游标按 `session_id` 隔离；某会话没有游标记录时，所有未作废且未被任何会话消费过的条目都算待消费（首次注入）。并发写用 `state.lock` 锁文件，游标用临时文件 + `os.replace` 原子替换。
+- 插话按会话隔离：写入时带 `sid`，归属由 `owner_session(entry, st)` 判定（`sid` 优先，旧数据看哪个会话消费过，再无则未归属）。`pending_for` / `pending_all` / `void_pending` 只作用于归属当前会话或未归属的条目，新对话不显示旧对话历史，也不重新注入旧会话消费过的条目。未归属条目由第一次看到它的 hook 认领并写回 `sid`。并发写用 `state.lock` 锁文件，游标用临时文件 + `os.replace` 原子替换。
 - 子代理事件（`agent_type` 不在主会话名单里；默认名单 `cli` / `default` / `main` / `workbuddy` / `codebuddy` / `codebuddy-code` / `primary`）跳过注入且不消费游标，避免后台子代理把插话吞掉。给主会话换了自定义 agent 名时，在 `config.json` 加 `"main_agent_types": ["你的名字", "cli"]`。
 - 任何异常（坏 JSON、缺字段、core 缺失、写盘失败）只记 `hook.error`，退出码 0 且无输出；命令尾部固定 `exit 0`，python 路径失效时退回 PATH 里的 `python`。
 
@@ -173,7 +173,7 @@ rem Windows
 ## 数据文件
 
 - `events.log` 里每次 hook 调用一行 `hook.fired`：`hook_event`、`session_id`、`tool`、`outcome`（`deny` / `inject` / `block` / `void` / `none` / `skip_subagent` / `slash_add` / `slash_status` / `slash_list` / `slash_clear`）、`count`、`ids`（`/interrupt` 写插话时 `form` 为 `raw` 或 `skill`）。>512 KB 轮转为 `events.log.1`。
-- `widget.log`：弹窗事件 `popup.start`、`popup.list.init`、`popup.delete`、`popup.submit`、`popup.cancel`、`popup.exit`（含 `reason`）、`popup.already_running`、`popup.tk.missing`。弹窗开着时才存在 `widget.pid`。
+- `widget.log`：弹窗事件 `popup.start`、`popup.list.init`、`popup.list.render`、`popup.delete`（含 `added`）、`popup.delete.click`（含 `added`）、`popup.submit`、`popup.cancel`、`popup.exit`（含 `reason`）、`popup.already_running`、`popup.tk.missing`。弹窗开着时才存在 `widget.pid`。
 - `install.log`：每次安装 / 卸载结果。
 
 ## 自己验证
@@ -188,10 +188,10 @@ rem Windows
 ## 限制（如实）
 
 - **不能打断正在流式生成的 thinking / 文本**。WorkBuddy 桌面端没有「运行中往对话框插话」的能力，插话只在边界生效：下一个工具调用前、一次工具返回后、回合结束前。
-- 如果 agent 整个回合不调用任何工具并且已经结束，插话留在收件箱，等该会话下一次工具调用或结束边界才注入；如果用户在对话框里直接发了新消息，残留插话被 `UserPromptSubmit` 作废，不会重复或过期注入。
+- 如果 agent 整个回合不调用任何工具并且已经结束，插话留在收件箱，等该会话下一次工具调用或结束边界才注入；如果用户在对话框里直接发了新消息，当前会话可认领的残留插话被 `UserPromptSubmit` 作废，不会重复或过期注入。
 - `/interrupt` 与热键、CLI 走同一条收件箱与边界：它拦下的是「提交后」的 prompt，不能打断正在流式生成 thinking / 文本；空闲时写入的插话没有回合可注入，下一条普通消息会把它作废。桌面端运行中能否在输入框发送 `/interrupt` 没有自动化端到端验证（见上一节「已知限制」）。
 - `Stop` hook 只在正常完成（`stopReason=completed`）时能把回合拉回来继续；用户手动点停止（interrupted / cancelled）时引擎会丢弃 `Stop` block，这时插话留在队列里，下次该会话工具调用时注入。
-- 作废是全局的：任意会话里用户在对话框发新消息，都会作废当前所有待消费插话。
+- 自动作废按会话划范围：在对话框发新消息只作废当前会话可认领的待消费插话；弹窗点 `×` 的手动删除是全局的（从列表移除并全局作废），自动作废的条目仍以删除线灰显。
 - 子代理不消费也不接收插话（见上）。
 - hook 每次调用是一个新 python 进程：经 Git Bash 实测 8 次为 209–253 ms（中位 217 ms），空闲后第一次最高约 0.5 s，这笔开销加到每个工具调用上；不需要插话时可在 `settings.json` 里临时删掉 `hooks.PostToolUse` 降噪，或卸载。
 - Windows 上依赖 Git Bash（WorkBuddy 在该平台本来就要求它）。python 解释器路径写在 hook 命令里，升级 / 卸载 python 后要重跑 `install.py`。

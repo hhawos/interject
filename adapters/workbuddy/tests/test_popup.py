@@ -111,6 +111,16 @@ class TestSubmit(TempHome):
         self.assertNotEqual(a["id"], b["id"])
         self.assertEqual([r["text"] for r in self.inbox()], ["先做甲", "再做乙"])
 
+    def test_submit_attaches_sid_only_for_recent_session(self):
+        fresh = {"ts": core.now_iso(), "ts_epoch": time.time(), "event": "hook.fired", "session_id": "sid-live"}
+        (self.home / core.EVENTS).write_text(json.dumps(fresh) + "\n", encoding="utf-8")
+        popup.submit("活跃会话插话")
+        self.assertEqual(self.inbox()[-1]["sid"], "sid-live")
+        stale = {"ts": core.now_iso(), "ts_epoch": time.time() - 300, "event": "hook.fired", "session_id": "sid-old"}
+        (self.home / core.EVENTS).write_text(json.dumps(stale) + "\n", encoding="utf-8")
+        popup.submit("空闲插话")
+        self.assertEqual(self.inbox()[-1]["sid"], "")
+
 
 class TestPidFile(TempHome):
     def test_write_read_clear_own_pid(self):

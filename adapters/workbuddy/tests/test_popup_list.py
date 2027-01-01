@@ -78,15 +78,29 @@ class TempHome(unittest.TestCase):
             os.environ["INTERJECT_HOME"] = self._old_home
         shutil.rmtree(self.home, ignore_errors=True)
 
-    def seed(self, n: int = 9, consumed: list[str] | None = None, voided: list[str] | None = None) -> list[dict]:
-        inbox = [{"id": f"id{i}", "ts": 1700000000.0 + i,
-                  "text": f"插话内容 {i}", "source": "hotkey"} for i in range(n)]
+    def seed(self, n: int = 9, consumed: list[str] | None = None, voided: list[str] | None = None,
+             deleted: list[str] | None = None, sid: str | None = None,
+             active_session: str | None = "sid-a") -> list[dict]:
+        inbox = []
+        for i in range(n):
+            rec = {"id": f"id{i}", "ts": 1700000000.0 + i,
+                   "text": f"插话内容 {i}", "source": "hotkey"}
+            if sid is not None:
+                rec["sid"] = sid
+            inbox.append(rec)
         (self.home / core.INBOX).write_text(
             "\n".join(json.dumps(m, ensure_ascii=False) for m in inbox) + "\n", encoding="utf-8")
         st = core.default_state()
         st["voided"] = list(voided or [])
+        st["deleted"] = list(deleted or [])
         st["sessions"] = {"sid-a": {"consumed": list(consumed or []), "updated": 1700000100.0}}
         core.save_state(st)
+        if active_session is None:
+            (self.home / core.EVENTS).write_text("", encoding="utf-8")
+        else:
+            ev = {"ts": core.now_iso(), "ts_epoch": time.time(),
+                  "event": "hook.fired", "session_id": active_session}
+            (self.home / core.EVENTS).write_text(json.dumps(ev, ensure_ascii=False) + "\n", encoding="utf-8")
         return inbox
 
     def inbox(self) -> list[dict]:
@@ -133,38 +147,66 @@ class TestClassification(TempHome):
         s = popup.snippet("第一行\n第二行 " + "长" * 60, limit=20)
         self.assertEqual(s, "第一行 第二行 " + "长" * 12 + "…")
 
-    def test_current_session_uses_events_then_cursor_fallback(self):
-        rows = self.seed(1)
-        ev = [{"session_id": "unknown"}, {"session_id": "sid-events"}, {"session_id": "unknown"}]
+    def test_current_session_requires_fresh_event_and_no_cursor_fallback(self):
+        self.seed(1)
+        now = time.time()
+        ev = [{"ts_epoch": now, "session_id": "unknown"},
+              {"ts_epoch": now, "session_id": "sid-events"},
+              {"ts_epoch": now, "session_id": "unknown"}]
         self.assertEqual(popup.current_session(events=ev), "sid-events")
+        stale = [{"ts_epoch": now - 300, "session_id": "sid-events"}]
+        self.assertEqual(popup.current_session(events=stale), "")
         st = core.default_state()
         st["sessions"] = {"old": {"updated": 10.0}, "new": {"updated": 20.0}}
-        self.assertEqual(popup.current_session(events=[], st=st), "new")
-        self.assertEqual(popup.current_session(events=[], st=core.default_state()), "")
+        self.assertEqual(popup.current_session(events=[], st=st), "")
 
 
 class TestDelete(TempHome):
-    def test_delete_writes_voided_and_preserves_sessions_and_inbox(self):
+    def test_delete_removes_row_and_writes_deleted_and_voided(self):
         inbox = self.seed(3, consumed=["id0", "id1"], voided=["id-kept"])
         st_before = self.state()
+        rows_before = popup.build_list_rows(inbox, st_before, "sid-a")
+        self.assertEqual([r["id"] for r in rows_before], ["id0", "id1", "id2"])
         self.assertTrue(popup.delete_entry("id2"))
         st = self.state()
         self.assertEqual(st["voided"], ["id-kept", "id2"])
+        self.assertEqual(st["deleted"], ["id2"])
         self.assertEqual(st["sessions"], st_before["sessions"])
         self.assertEqual([m["id"] for m in self.inbox()], [m["id"] for m in inbox])
         self.assertEqual([e["event"] for e in self.widget_log()], ["popup.delete"])
         self.assertEqual(self.widget_log()[0]["id"], "id2")
+        self.assertTrue(self.widget_log()[0]["added"])
+        rows_after = popup.build_list_rows(self.inbox(), st, "sid-a")
+        self.assertEqual([r["id"] for r in rows_after], ["id0", "id1"])
+        self.assertNotIn("id2", [r["id"] for r in rows_after])
+
+    def test_auto_void_stays_struck_until_manual_delete(self):
+        self.seed(2, voided=["id0"])
+        st = self.state()
+        self.assertEqual(st["deleted"], [])
         rows = popup.build_list_rows(self.inbox(), st, "sid-a")
-        self.assertEqual(rows[-1]["status"], "voided")
-        self.assertTrue(rows[-1]["struck"])
+        self.assertEqual([r["id"] for r in rows], ["id0", "id1"])
+        self.assertEqual(rows[0]["status"], "voided")
+        self.assertTrue(rows[0]["struck"])
+        self.assertTrue(popup.delete_entry("id0"))
+        self.assertEqual([r["id"] for r in popup.build_list_rows(self.inbox(), self.state(), "sid-a")], ["id1"])
 
     def test_delete_is_idempotent(self):
         self.seed(1)
         self.assertTrue(popup.delete_entry("id0"))
         self.assertFalse(popup.delete_entry("id0"))
         self.assertEqual(self.state()["voided"], ["id0"])
+        self.assertEqual(self.state()["deleted"], ["id0"])
         self.assertEqual([e["event"] for e in self.widget_log()], ["popup.delete"])
         self.assertFalse(popup.delete_entry("  "))
+
+    def test_legacy_cursor_without_deleted_key(self):
+        self.seed(1)
+        (self.home / core.STATE).write_text('{"version":1,"voided":[],"sessions":{}}', encoding="utf-8")
+        self.assertEqual(core.load_state()["deleted"], [])
+        self.assertTrue(popup.delete_entry("id0"))
+        self.assertEqual(self.state()["deleted"], ["id0"])
+        self.assertEqual(popup.build_list_rows(), [])
 
     def test_missing_inbox_and_cursor_do_not_crash(self):
         self.assertEqual(popup.build_list_rows(), [])
@@ -172,7 +214,47 @@ class TestDelete(TempHome):
         self.assertEqual(popup.current_session(), "")
         self.assertTrue(popup.delete_entry("id-x"))
         self.assertEqual(self.state()["voided"], ["id-x"])
+        self.assertEqual(self.state()["deleted"], ["id-x"])
         self.assertFalse((self.home / core.INBOX).exists())
+
+
+class TestSessionFilter(TempHome):
+    def test_list_shows_only_own_and_unassigned_entries(self):
+        inbox = [
+            {"id": "a1", "ts": 1700000001.0, "text": "A 会话", "source": "hotkey", "sid": "sid-a"},
+            {"id": "b1", "ts": 1700000002.0, "text": "B 会话", "source": "hotkey", "sid": "sid-b"},
+            {"id": "u1", "ts": 1700000003.0, "text": "未归属", "source": "cli", "sid": ""},
+            {"id": "del1", "ts": 1700000004.0, "text": "已删除", "source": "hotkey", "sid": "sid-a"},
+        ]
+        (self.home / core.INBOX).write_text(
+            "\n".join(json.dumps(m, ensure_ascii=False) for m in inbox) + "\n", encoding="utf-8")
+        st = core.default_state()
+        st["voided"] = ["b1", "del1"]
+        st["deleted"] = ["del1"]
+        st["sessions"] = {"sid-a": {"consumed": ["a1"], "updated": 1700000100.0}}
+        core.save_state(st)
+        self.assertEqual([r["id"] for r in popup.build_views(inbox, st, "sid-a")], ["a1", "u1"])
+        self.assertEqual([r["id"] for r in popup.build_views(inbox, st, "sid-b")], ["b1", "u1"])
+        self.assertEqual([r["id"] for r in popup.build_views(inbox, st, "")], ["u1"])
+        a_rows = popup.build_list_rows(inbox, st, "sid-a")
+        self.assertEqual(a_rows[0]["status"], "consumed")
+        self.assertTrue(a_rows[0]["struck"])
+
+    def test_legacy_inbox_consumed_by_other_session_is_hidden(self):
+        self.seed(3, consumed=["id0", "id1"], sid=None)
+        st = self.state()
+        self.assertEqual(core.owner_session(self.inbox()[0], st), "sid-a")
+        rows = popup.build_views(self.inbox(), st, "sid-b")
+        self.assertEqual([r["id"] for r in rows], ["id2"])
+        self.assertEqual([r["id"] for r in popup.build_views(self.inbox(), st, "sid-a")],
+                         ["id0", "id1", "id2"])
+
+    def test_no_active_session_shows_only_unassigned_rows(self):
+        self.seed(3, consumed=["id0"], sid="sid-a", active_session=None)
+        self.assertEqual(popup.current_session(), "")
+        self.assertEqual([r["id"] for r in popup.build_list_rows()], [])
+        added = core.add_interjection("空闲插话", source="cli", sid="")
+        self.assertEqual([r["id"] for r in popup.build_list_rows()], [added["id"]])
 
 
 @unittest.skipUnless(IS_WIN and TK_PY, "GUI test needs Windows + a python with tkinter")
@@ -203,19 +285,19 @@ class TestGuiRendering(TempHome):
             self.assertNotIn("overstrike", fonts[2])
             self.assertEqual(fgs[0], popup.MUTED)
             self.assertEqual(fgs[2], popup.FG)
-            # click the `×` button of the pending row via Tk callback
+            # click the `×` button of the pending row via Tk callback: the row disappears
             panel.rows[2]["delete"].invoke()
             root.update()
             self.assertEqual(self.state()["voided"], ["id1", "id2"])
+            self.assertEqual(self.state()["deleted"], ["id2"])
             self.assertIn("popup.delete", [e["event"] for e in self.widget_log()])
-            self.assertEqual(panel.rows[2]["view"]["status"], "voided")
-            self.assertIn("overstrike", str(panel.rows[2]["label"].cget("font")))
-            self.assertIn("[hotkey|已作废]", panel.rows[2]["label"].cget("text"))
+            self.assertEqual(len(panel.rows), 2)
+            self.assertEqual([r["view"]["id"] for r in panel.rows], ["id0", "id1"])
         finally:
             root.destroy()
 
     def test_real_popup_process_renders_deletes_and_submits(self):
-        inbox = self.seed(9, consumed=["id0", "id2", "id3", "id4", "id5", "id6", "id7", "id8"])
+        self.seed(7, consumed=["id0", "id2", "id3", "id4", "id5", "id6"])
         env = dict(self.env, INTERJECT_POPUP_TEST_DELETE="id2", INTERJECT_POPUP_TEST_ENTER="新插话 GUI")
         p = subprocess.Popen([TK_PY, str(POPUP)], env=env, stdin=subprocess.DEVNULL,
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -234,18 +316,25 @@ class TestGuiRendering(TempHome):
         self.assertIn("popup.submit", events)
         self.assertEqual(events[-1], "popup.exit")
         self.assertEqual(self.widget_log()[-1]["reason"], "submitted")
-        render = [e for e in self.widget_log() if e["event"] == "popup.list.render"][0]
-        self.assertEqual(len(render["rows"]), 7)
-        self.assertTrue(any(r["struck"] and "overstrike" in r["font"] for r in render["rows"]))
+        renders = [e for e in self.widget_log() if e["event"] == "popup.list.render"]
+        self.assertEqual(len(renders), 2)
+        self.assertEqual([r["count"] for r in renders], [7, 6])
+        self.assertEqual(len(renders[0]["rows"]), 7)
+        self.assertEqual(len(renders[1]["rows"]), 6)
+        self.assertNotIn("id2", [r["id"] for r in renders[1]["rows"]])
+        self.assertTrue(any(r["struck"] and "overstrike" in r["font"] for r in renders[0]["rows"]))
         self.assertEqual(self.state()["voided"], ["id2"])
+        self.assertEqual(self.state()["deleted"], ["id2"])
         self.assertEqual(self.state()["sessions"]["sid-a"]["consumed"],
-                         ["id0", "id2", "id3", "id4", "id5", "id6", "id7", "id8"])
+                         ["id0", "id2", "id3", "id4", "id5", "id6"])
         self.assertIn("popup.delete.click", events)
         self.assertEqual([e for e in self.widget_log() if e["event"] == "popup.delete.click"][0]["added"], True)
+        self.assertTrue([e for e in self.widget_log() if e["event"] == "popup.delete"][0]["added"])
         rows = self.inbox()
-        self.assertEqual(len(rows), 10)
+        self.assertEqual(len(rows), 8)
         self.assertEqual(rows[-1]["text"], "新插话 GUI")
         self.assertEqual(rows[-1]["source"], "hotkey")
+        self.assertEqual(rows[-1]["sid"], "sid-a")
         self.assertEqual(core.read_pid(core.WIDGET_PID), 0)
 
 
