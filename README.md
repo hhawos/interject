@@ -23,9 +23,10 @@ adapters/workbuddy/                      WorkBuddy 适配器（Windows / macOS /
   install.py  uninstall.py  core.py
   hooks/interject_hook.py                hook 进程：按事件名分发 deny / additionalContext / block / void
   bin/interject.py                       CLI：add / popup / stop / list / clear / status
+  bin/interject_watch.py                 进度 watcher（后台任务）：把插话消费进度打到「后台任务」面板，回合结束自动退出
   widget/hotkey_popup.pyw                一次性弹窗（仅 Windows，tkinter + ctypes，无第三方依赖，无常驻）
   templates/                             interject.cmd / start_widget.vbs 模板
-  tests/test_hook.py  tests/test_install.py  tests/test_popup.py
+  tests/test_hook.py  tests/test_install.py  tests/test_popup.py  tests/test_watch.py
   README.md                              适配器细节、验证步骤、故障排查
 ```
 
@@ -48,6 +49,18 @@ adapters/workbuddy/                      WorkBuddy 适配器（Windows / macOS /
 - 游标按会话隔离，每条插话对每个会话至多投递一次；`UserPromptSubmit` 或 `interject clear` 全局作废。
 - hook 永不阻断：任何异常都只记日志、退出码 0；命令末尾固定 `exit 0`。
 - 协议、状态机、并发与失败模式详见 [`docs/DESIGN.md`](docs/DESIGN.md)。
+
+## 侧边栏进度（后台任务 watcher）
+
+想在 agent 干活时看到「插话消费进度」，用一个短命的 watcher 进程把状态流打出来：
+
+- 加载了 `interrupt` 技能的回合，模型开工前的第一个动作是用 Bash 工具以**后台任务**（`run_in_background`）启动 `python ~/.workbuddy/interrupt/app/bin/interject_watch.py`，随后照常干活。WorkBuddy 侧边栏的「后台任务」面板会实时显示它的输出。
+- 输出是有变化立刻打、无变化每 1 秒心跳一行的进度快照：
+  `[interject] 会话 d45a51e0 | 待消费 1 | 本会话已消费 2 | 已作废 0 | 最近投递 12:21:45 id=b9146da5 「别改测试文件…」`
+  （待消费 = 该会话未消费且未作废条数；首次无游标按 hook 语义全部算待消费。会话缺省自动跟随 `events.log` 里最近活动的 `session_id`，也可 `--session <id>` 固定。）
+- **回合结束自动退出，不留常驻。** `Stop` hook 放行回合时会往 `events.log` 追加一条 `turn.end`（带 `session_id`）；watcher 看到自己关注会话且 `ts_epoch ≥` 启动时刻的 `turn.end` 后打印最后一行并以 0 退出。Stop 被 block（还有插话要投递）或子代理的 Stop 不写 `turn.end`。下一回合模型再起一个新的。
+- 防呆：`--max-seconds` 默认 1800 秒到点自动退出；输出管道被关闭（BrokenPipe）静默退 0；同会话已有存活 watcher 时（数据目录里的 `watch.<session>.pid`）新实例打印 `already watching pid=…` 后立即退 0，不重复起。`interject status` 也会列出正在跑的 watcher。
+- **依赖模型按 skill 指示启动。** hook 无法直接往侧边栏 UI 塞内容，watcher 也不是常驻服务或宿主插件：没加载 `interrupt` 技能的会话不会自动出现进度条（可手动运行上面的命令）；每个这样的回合会短暂出现一条后台任务；回合被用户手动点停止时引擎不调放行的 Stop hook，`turn.end` 不会写，watcher 会在下一会话活动中跟随新会话、或到 `--max-seconds` 上限自行退出。
 
 ## Quickstart
 
@@ -72,7 +85,7 @@ python adapters/workbuddy/install.py --hotkey ctrl+alt+j   # 可选：换热键�
 | 位置 | 内容 |
 | --- | --- |
 | `~/.workbuddy/settings.json` | 合并进 4 条 hooks（`hooks` 键之外一个字节都不动；先备份为 `settings.json.bak-interrupt-<时间戳>`） |
-| `~/.workbuddy/interrupt/app/` | 运行时副本（core、hook、CLI、弹窗） |
+| `~/.workbuddy/interrupt/app/` | 运行时副本（core、hook、CLI、进度 watcher、弹窗） |
 | `~/.workbuddy/skills/interrupt/SKILL.md` | 模型侧插话协议 |
 | 数据文件 `~/.workbuddy/interrupt/` | `inbox.jsonl`、`cursor.json`、`config.json`、`events.log`（已存在的不覆盖） |
 | 开始菜单 `Programs\Interject 插话.lnk`（仅 Windows，带 tkinter 的 Python） | 快捷方式属性里的 Hotkey = `CTRL+ALT+I`；按下只启动一次弹窗，不留常驻进程 |
@@ -113,8 +126,9 @@ python adapters/workbuddy/install.py --hotkey ctrl+alt+j   # 可选：换热键�
 
 macOS / Linux 用 `~/.workbuddy/interrupt/app/bin/interject`，或任何平台都行：`python ~/.workbuddy/interrupt/app/bin/interject.py add "…"`。
 
-- `add`（无参数时读 stdin）、`popup`（无参数时默认走这条；脱离 shell 后立即返回，已开着则提示「已打开」返回 0）、`stop`、`list`（`PENDING` / `consumed` / `voided`）、`clear`（全部作废，历史保留）、`status`（待消费数、热键、弹窗是否在跑、`widget.log` 与 `events.log` 尾部）。
+- `add`（无参数时读 stdin）、`popup`（无参数时默认走这条；脱离 shell 后立即返回，已开着则提示「已打开」返回 0）、`stop`、`list`（`PENDING` / `consumed` / `voided`）、`clear`（全部作废，历史保留）、`status`（待消费数、热键、弹窗是否在跑、进度 watcher 是否在跑、`widget.log` 与 `events.log` 尾部）。
 - `popup` 仅 Windows；其它平台明确报错并返回非 0（用 `add`）。
+- 进度 watcher：`python ~/.workbuddy/interrupt/app/bin/interject_watch.py [--session <id>] [--max-seconds 1800] [--interval 0.25] [--heartbeat 1.0]`，通常由模型按 skill 指示以后台任务方式启动，见上一节。
 
 **平台降级**：热键弹窗仅 Windows。macOS / Linux、或者 Windows 上找不到带 tkinter 的 Python 时，`install.py` 不报错，打印提示并降级为纯 CLI 模式（不创建快捷方式）。`--autostart` / `--no-autostart` 已废弃，只为兼容旧脚本保留，只会打印废弃提示并照常清理旧残留。
 
@@ -128,6 +142,7 @@ macOS / Linux 用 `~/.workbuddy/interrupt/app/bin/interject`，或任何平台�
 - 作废是全局的：任意会话里你在对话框发新消息，都会作废当前所有待消费插话。
 - hook 每次调用是一个新 Python 进程。经 Git Bash 实测 8 次为 209–253 ms（中位 217 ms），空闲后首次最高约 0.5 s，这笔开销加到每个工具调用上。介意的话可以在 `settings.json` 里删掉 `hooks.PostToolUse`，或只在需要时安装。
 - 注入文本是提示，不是硬约束：模型偶尔会无视「立刻停」。重新插一条更明确的通常管用。
+- 进度 watcher 依赖 agent 按 `skills/interrupt/SKILL.md` 的指示在开工前用后台任务启动；hook 无法直接往侧边栏 UI 塞内容。没加载该技能的会话不会自动出现进度条；每个生效回合会短暂出现一条后台任务（随回合结束自行退出，不留常驻）。回合被手动点停止时没有 `turn.end`，watcher 要等下一会话活动或 `--max-seconds` 上限才退出。
 - Windows 上依赖 Git Bash；hook 命令里写的是安装时选中的 Python 绝对路径，换 / 升级 Python 后要重跑 `install.py`。
 - 只在 WorkBuddy 桌面版 5.13.2（Windows）实测。macOS / Linux 的路径解析与命令拼接有单测，但没有在真实宿主上跑过。
 
@@ -178,7 +193,7 @@ python adapters/workbuddy/uninstall.py --purge  # 连收件箱、游标、日志
 
 ## English (short)
 
-**interject** lets you cut into a running AI agent turn with a one-line correction. You write the correction through a one-shot hotkey popup (Windows, `Ctrl+Alt+I`, started by a Start Menu shortcut's Hotkey property), the dialog command `/interrupt <text>` (the `UserPromptSubmit` hook blocks the prompt, writes it to the inbox and never sends it to the model), or a tiny CLI; a host hook delivers it at the next turn boundary as a `<user-interjection>` message, and the bundled skill tells the model to stop, restate the new direction, replan and continue. No resident process: the popup starts on demand, writes the inbox on Enter and exits at once; there is no autostart and nothing lingers in the background.
+**interject** lets you cut into a running AI agent turn with a one-line correction. You write the correction through a one-shot hotkey popup (Windows, `Ctrl+Alt+I`, started by a Start Menu shortcut's Hotkey property), the dialog command `/interrupt <text>` (the `UserPromptSubmit` hook blocks the prompt, writes it to the inbox and never sends it to the model), or a tiny CLI; a host hook delivers it at the next turn boundary as a `<user-interjection>` message, and the bundled skill tells the model to stop, restate the new direction, replan and continue. No resident process: the popup starts on demand, writes the inbox on Enter and exits at once; there is no autostart and nothing lingers in the background. While a turn runs, the skill also has the agent start a short-lived background watcher (`bin/interject_watch.py`) that prints one progress line per second (pending / consumed / voided / last delivery) into the sidebar background-task panel and exits by itself when the Stop hook releases the turn (`turn.end` event).
 
 Honest scope:
 

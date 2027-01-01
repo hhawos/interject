@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import tempfile
 import time
 import uuid
@@ -408,6 +409,32 @@ def live_pid(name: str = WIDGET_PID) -> int:
     """Recorded pid if that process is alive, else 0 (missing or stale pid file)."""
     pid = read_pid(name)
     return pid if pid > 0 and pid_alive(pid) else 0
+
+
+WATCH_PID_PREFIX = "watch."
+
+
+def watch_pid_name(sid: str) -> str:
+    """Pid file name of the progress watcher for one session: watch.<safe sid>.pid."""
+    key = re.sub(r"[^A-Za-z0-9_.-]", "_", (sid or "").strip())[:64] or "auto"
+    return f"{WATCH_PID_PREFIX}{key}.pid"
+
+
+def live_watchers() -> list[tuple[str, int]]:
+    """(session key, pid) of progress watchers whose pid file points at a live process."""
+    out: list[tuple[str, int]] = []
+    try:
+        files = sorted(data_dir().glob(f"{WATCH_PID_PREFIX}*.pid"))
+    except OSError:
+        return out
+    for p in files:
+        try:
+            pid = int(p.read_text(encoding="utf-8").strip())
+        except (OSError, ValueError):
+            continue
+        if pid > 0 and pid_alive(pid):
+            out.append((p.name[len(WATCH_PID_PREFIX):-len(".pid")], pid))
+    return out
 
 
 def kill_pid(pid: int, wait: float = 0.4) -> bool:
