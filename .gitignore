@@ -1,0 +1,35 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Local run data, logs and evidence (never publish)
+evidence/
+.tmp/
+*.log
+*.log.[0-9]
+inbox.jsonl
+cursor.json
+config.json
+events.log
+widget.log
+install.log
+widget.pid
+state.lock
+
+# Settings backups / partial writes
+*.bak-interrupt-*
+*.tmp-interrupt-*
+settings.json.bak*
+
+# Machine-specific files rendered by install.py (live in ~/.workbuddy, not in git)
+adapters/workbuddy/bin/interject.cmd
+adapters/workbuddy/bin/interject
+adapters/workbuddy/widget/start_widget.vbs
+
+# OS / editors
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

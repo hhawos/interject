@@ -1,0 +1,187 @@
+# interject 设计说明：协议与生命周期
+
+本文说明 interject 的数据模型、投递协议、边界条件和已知取舍。实现见 `adapters/workbuddy/`（WorkBuddy 桌面端适配）。
+
+## 1. 问题与约束
+
+用户希望在 agent 思考或执行期间补一句「方向不对，改成 X」。宿主（WorkBuddy 桌面版）没有提供「往运行中的回合插入用户消息」的接口，但提供了 hooks：在固定事件点调用外部命令，命令可以通过 stdout 返回 JSON 影响引擎行为。
+
+所以 interject 不去碰对话流，而是：
+
+1. 把用户的话写进一个**本地收件箱**（append-only JSONL），与宿主进程完全解耦；
+2. 由 hooks 在**下一个回合边界**把收件箱里未投递的条目取出来，包装成带 `<user-interjection>` 标签的注入文本；
+3. 模型按 `skills/interrupt/SKILL.md` 的协议处理：立刻停、复述、重规划、继续。
+
+一句话：**插话是队列投递，不是流式中断。** 纯 SKILL.md 做不到运行中插话，必须有宿主 hooks 这个投递通道。
+
+## 2. 数据模型
+
+数据目录：`~/.workbuddy/interrupt`（环境变量 `INTERJECT_HOME` 可覆盖；`core.data_dir()` 是唯一解析点，hook、CLI、小窗、安装器共用）。
+
+### inbox.jsonl
+
+每行一条插话，只追加：
+
+```json
+{"id": "9f2c1a7b3d40", "ts": 1798776000.123, "text": "别改测试文件，只改源码", "source": "hotkey"}
+```
+
+| 字段 | 含义 |
+| --- | --- |
+| `id` | 12 位十六进制随机串，投递与作废的唯一键 |
+| `ts` | epoch 秒（float），多条按 `(ts, id)` 升序投递 |
+| `text` | 用户原文，已 `strip()`，不允许空 |
+| `source` | `hotkey` / `cli` / 其它调用方自定义 |
+
+读取时容错：坏行跳过、重复 id 只取第一条、空 text 丢弃、超过 1000 行时裁剪最旧的。裁剪由 `add_interjection` 在加锁后执行。
+
+### cursor.json
+
+```json
+{
+  "version": 1,
+  "voided": ["id1", "id2"],
+  "sessions": {
+    "<session_id>": {"consumed": ["id3"], "updated": 1798776000.0}
+  }
+}
+```
+
+- `voided`：全局作废的 id（用户在对话框里自己发了消息，或执行了 `interject clear`）。
+- `sessions[sid].consumed`：该会话已投递的 id。
+- 两个列表各保留最近 800 个 id，会话记录最多保留最近更新的 60 个，避免文件无限增长。
+
+一条插话对某个会话 `sid` 是 **pending（待投递）** 当且仅当：`id ∉ voided` 且 `id ∉ sessions[sid].consumed`。
+
+没有 `sid` 记录的新会话，会把所有未作废且未被任何会话消费过的条目都视为待投递（首次注入）。这保证「刚装的工具，开个新会话就能收到之前写下的插话」。
+
+### 其它文件
+
+| 文件 | 用途 |
+| --- | --- |
+| `config.json` | `{"hotkey": "ctrl+alt+i"}`；可加 `"main_agent_types": [...]` 覆盖主会话 agent 名单 |
+| `events.log` | hook / CLI 审计日志，每行一个 JSON；超过 512 KB 轮转为 `events.log.1` |
+| `widget.log` | 热键小窗日志（仅 Windows） |
+| `install.log` | 安装 / 卸载结果 |
+| `state.lock` | 跨进程互斥用的锁文件（见 §6） |
+| `widget.pid` | 小窗进程号 |
+
+## 3. 投递协议（WorkBuddy hooks）
+
+写入 `~/.workbuddy/settings.json` 的 `hooks` 字段，四个事件各一条命令（超时 10s）：
+
+| 事件 | matcher | 有待投递插话时 stdout | 游标 |
+| --- | --- | --- | --- |
+| `PreToolUse` | `*` | `{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"<注入文本>"}}` | 前移 |
+| `PostToolUse` | `*` | `{"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":"<注入文本>"}}` | 前移 |
+| `Stop` | 无 | `{"decision":"block","reason":"<注入文本>"}` | 前移 |
+| `UserPromptSubmit` | 无 | 无输出；把当时所有待投递插话写入 `voided` | 作废 |
+
+没有待投递插话时：无输出、退出码 0。
+
+### 注入文本
+
+```
+<user-interjection ts="2026-01-01T12:00:00+08:00" source="hotkey">用户在你执行 Edit 之前插话（最高优先级，立即照做）：别改测试文件</user-interjection>
+<user-interjection ts="..." source="cli">...</user-interjection>
+立刻停止当前动作：不要继续原计划，也不要先执行被拦下的这个工具调用。把上面的插话当作用户的最新指示，基于它重新规划后再继续，并先用一句话向用户确认你理解到的调整。
+```
+
+多条按时间升序各包一层，末尾跟一句按事件区分的指令（`INSTR_PRE` / `INSTR_POST` / `INSTR_STOP`）。`where` 短语带工具名，例如「用户在你执行 Bash 之后插话」。
+
+### 引擎侧的消费点（实测）
+
+- `PreToolUse` 的 `deny` 让该工具调用失败，错误文本为 `PreToolUse:<工具> hook blocked this tool call: <reason>`，模型拿到错误后继续推理，于是读到插话。
+- `PostToolUse` 的 `additionalContext` 作为附加提示拼进工具结果。
+- `Stop` 的 `block` 在 `stopReason=completed` 时变成 `Stop hook feedback:\n<reason>` 并重新调用模型。
+
+选择 `deny` 而不是「放行 + 附带提示」是因为：被拦下的那个调用在用户改方向后大概率已经不该执行（例如正要改错文件）；拦下同时传递原因，一步到位，且工具的失败会让模型必须重新规划。
+
+### 子代理隔离
+
+子代理事件带着父会话的 `session_id`，如果让它参与投递，会先把插话消费掉，主会话就再也看不到。因此 hook 检查 `agent_type`：
+
+- 为空视为主会话；
+- 在 `config.json` 的 `main_agent_types`（若存在）里查；
+- 否则与默认主会话名单比较（`cli`、`default`、`main`、`workbuddy`、`codebuddy`、`codebuddy-code`、`primary`）。
+
+非主会话直接返回，不输出、不消费游标，日志记 `outcome=skip_subagent`。
+
+## 4. 生命周期
+
+```
+用户按热键 / 跑 CLI
+        │  add_interjection(text, source)
+        ▼
+   inbox.jsonl 追加一条  ──────────────►  status = pending
+        │
+        ├── 某会话的下一个边界（PreToolUse / PostToolUse / Stop）
+        │       └─ 取 pending_for(sid) → 生成注入文本 → mark_consumed(sid, ids) → 输出 JSON
+        │                                                       status = consumed（对 sid）
+        │
+        ├── 用户在对话框直接发消息（UserPromptSubmit）
+        │       └─ 所有 pending 写入 voided                status = voided（所有会话）
+        │
+        └── 用户跑 `interject clear`（void_pending）
+                └─ 同上
+```
+
+关键语义：
+
+- **消费即投递**：先写游标、再输出 JSON，宁可极端情况下丢一条（进程在两步之间被杀），也不重复注入。重复注入会让模型把同一句插话当成两条矛盾指令。
+- **作废是全局的**：任意会话的 `UserPromptSubmit` 作废所有 pending。用户已经在对话框里亲口说了新要求，残留插话属过期信息，不该再注入到任何会话。
+- **游标按会话隔离**：A 会话消费过的条目，B 会话仍可收到（B 没见过这条）。多开任务时每条插话对每个会话至多投递一次。
+- **新会话的首次注入**：见 §2。
+
+## 5. 边界与失败模式
+
+| 情形 | 行为 |
+| --- | --- |
+| 空 stdin、非 JSON、非对象、缺字段 | 直接返回，退出码 0 |
+| `cursor.json` 损坏 | 按默认状态处理（等价于没有游标）；若 inbox 有一条已消费过的合法条目，它会被再投递一次，这是有意的降级 |
+| inbox 有坏行 | 跳过坏行 |
+| `core.py` 缺失 / 导入失败 | hook 静默退出 0 |
+| 写盘异常、锁超时 | hook 记 `hook.error` 后退出 0 |
+| python 路径失效 | hook 命令里 `[ -x "$P" ] || P=python` 退回 PATH 上的 `python`；再不行也只是 `exit 0` |
+| 命令里路径含空格 / 单引号 | 单引号包裹，`'` 转义为 `'\''` |
+
+**hook 永不阻断**：任何异常都只写日志，退出码恒为 0；命令末尾固定 `exit 0` 兜底。最坏情况是这条插话没送达，而不是工具调用被卡死。
+
+## 6. 并发
+
+热键小窗、CLI、多个会话的 hook 是不同进程，同时读写同一批文件。
+
+- 互斥：`state.lock` 用 `O_CREAT|O_EXCL` 独占创建，写 pid；超过 5s 视为陈旧锁并删除；等待 `timeout`（hook 0.5s、`void_pending` 1.0s）后仍拿不到锁就**无锁继续**——不让 hook 因为锁而卡住工具调用。
+- 原子写：`cursor.json`、裁剪后的 `inbox.jsonl` 一律写临时文件 + `fsync` + `os.replace`。
+- 追加写：inbox / events 用 `O_APPEND` 单次 `os.write`，遇到 Windows 共享冲突短暂重试（最多 40 次 × 10ms）。
+- 结果：两个并发 hook 抢同一条插话，只有一个会输出 `deny`，另一个看到游标已前移后静默（有单测覆盖）。
+
+## 7. 为什么不能打断流式 thinking
+
+宿主引擎的模型调用是一次性流式请求：hook 只能在引擎主动调用外部命令的事件点上运行，而模型正在流式生成 token 的这段时间里没有这样的点。往对话框写入文本、往 stdout 塞东西都不会进入正在进行的那次请求；能做的只有等这次请求结束，在引擎做下一步动作时把插话送进去。
+
+对流式 thinking 而言，模型生成期间的「思考」已经是本次响应的内部过程，hook 无权也无法改写。所以插话最早的影响点是：
+
+1. 下一个工具调用之前（`PreToolUse`，deny 并给原因）；
+2. 一次工具返回之后（`PostToolUse`，additionalContext）；
+3. 模型准备结束回合时（`Stop`，block 并把原因反馈给模型）。
+
+这三种都不在 token 流里，因此表现为「工具边界立即生效」，而不是「打断当前输出」。
+
+## 8. 已知限制与取舍
+
+- **用户手动点停止**（interrupted / cancelled）：引擎会丢弃 `Stop` hook 的 block，插话留在队列里，等该会话下一次工具调用或回合边界再投递。
+- **整个回合不调用工具**：插话只能等下一次边界；若用户直接发新消息则被作废。
+- **子代理**不消费、也不接收插话（见 §3 子代理隔离）。后台子代理跑的步骤不会被插话纠正；纠正发生在主会话的下一步。
+- **每次 hook 是一个新 python 进程**：用 `-S` 跳过 site 加速，实测经 Git Bash 约 209–253 ms（中位 217 ms），空闲后首次最高约 0.5 s。这笔开销加到每个工具调用上；不需要时可在 `settings.json` 里删掉 `hooks.PostToolUse` 或卸载。
+- **热键小窗仅 Windows**：tkinter + Win32 `RegisterHotKey`。非 Windows 或没有 tkinter 时安装器降级为纯 CLI，不报错。热键被占用（err 1409）时小窗写日志后退出，CLI 照常可用。
+- **说明文档是提示，不是强制**：模型偶尔会忽略注入文本（SKILL.md 说了「立刻停」也一样）。这是概率问题，缓解手段是反复插话或给更明确的指令。
+- **作废是全局的**：见 §4。
+
+## 9. 安全说明
+
+- 所有数据都在本地数据目录，不联网、不上传；hook 只做本地文件读写。
+- 插话原文会进入模型上下文，等价于用户自己发的消息；共享机器上注意 `~/.workbuddy/interrupt/inbox.jsonl` 与 `events.log` 的权限。
+- 事件日志只记长度、id、outcome 等元数据，不记插话正文；`install.log` 记路径。
+- 安装会修改 `~/.workbuddy/settings.json`：先备份为 `settings.json.bak-interrupt-<时间戳>`，只动 `hooks` 键，写入前重解析校验，失败回滚到原始字节。
+- hook 命令只执行一个 python 脚本并固定 `exit 0`，不包含用户输入；命令里的路径在安装时单引号转义。

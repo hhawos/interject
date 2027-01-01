@@ -1,0 +1,330 @@
+"""Unit tests for the interrupt hook, CLI and settings merge.
+
+Run from the repo root:
+    python -m unittest discover -s adapters/workbuddy/tests -v
+Every test uses a throw-away INTERJECT_HOME, the real user data dir is never touched.
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+WB = HERE.parent  # adapters/workbuddy/
+sys.path.insert(0, str(WB))
+
+import install as installer  # noqa: E402
+
+HOOK = WB / "hooks" / "interject_hook.py"
+CLI = WB / "bin" / "interject.py"
+PY = sys.executable
+
+
+class HookTestBase(unittest.TestCase):
+    def setUp(self):
+        self.home = Path(tempfile.mkdtemp(prefix="interject-test-"))
+        (self.home / "inbox.jsonl").write_text("", encoding="utf-8")
+        (self.home / "cursor.json").write_text('{"version":1,"voided":[],"sessions":{}}', encoding="utf-8")
+        (self.home / "config.json").write_text('{"hotkey":"ctrl+alt+i"}', encoding="utf-8")
+        self.env = dict(os.environ, INTERJECT_HOME=str(self.home), PYTHONIOENCODING="utf-8")
+
+    def tearDown(self):
+        shutil.rmtree(self.home, ignore_errors=True)
+
+    # helpers ---------------------------------------------------------
+    def run_hook(self, payload, raw: bytes | None = None):
+        data = raw if raw is not None else json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        r = subprocess.run([PY, str(HOOK)], input=data, capture_output=True, env=self.env, timeout=30)
+        return r
+
+    def hook(self, event: str, **extra):
+        payload = {"hook_event_name": event, "session_id": "sess-A", "cwd": str(self.home), "transcript_path": ""}
+        payload.update(extra)
+        r = self.run_hook(payload)
+        self.assertEqual(r.returncode, 0, f"hook exit {r.returncode} stderr={r.stderr!r}")
+        out = r.stdout.decode("utf-8", errors="replace").strip()
+        return json.loads(out) if out else None
+
+    def add(self, text: str, source: str = "cli") -> dict:
+        r = subprocess.run([PY, str(CLI), "add", text], capture_output=True, env=self.env, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr.decode("utf-8", errors="replace"))
+        lines = [json.loads(x) for x in (self.home / "inbox.jsonl").read_text(encoding="utf-8").splitlines() if x.strip()]
+        return lines[-1]
+
+    def state(self) -> dict:
+        return json.loads((self.home / "cursor.json").read_text(encoding="utf-8"))
+
+    def events(self) -> list[dict]:
+        p = self.home / "events.log"
+        if not p.exists():
+            return []
+        return [json.loads(x) for x in p.read_text(encoding="utf-8").splitlines() if x.strip()]
+
+
+class TestNoInterjection(HookTestBase):
+    def test_pre_tool_use_silent(self):
+        out = self.hook("PreToolUse", tool_name="Bash", tool_input={"command": "ls"}, tool_use_id="t1")
+        self.assertIsNone(out)
+        self.assertEqual(self.state()["sessions"], {})
+
+    def test_all_events_silent(self):
+        for ev in ("PreToolUse", "PostToolUse", "Stop", "UserPromptSubmit"):
+            self.assertIsNone(self.hook(ev, tool_name="Read"))
+
+    def test_unknown_event_silent(self):
+        self.assertIsNone(self.hook("Notification", message="hi"))
+
+    def test_fired_logged_every_time(self):
+        self.hook("PreToolUse", tool_name="Bash")
+        evs = [e for e in self.events() if e.get("event") == "hook.fired"]
+        self.assertEqual(len(evs), 1)
+        self.assertEqual(evs[0]["outcome"], "none")
+        self.assertEqual(evs[0]["hook_event"], "PreToolUse")
+
+
+class TestPreToolUse(HookTestBase):
+    def test_deny_and_reason(self):
+        e = self.add("别改测试文件，只改源码", "hotkey")
+        out = self.hook("PreToolUse", tool_name="Edit", tool_input={"file_path": "x"}, tool_use_id="t1")
+        self.assertIsNotNone(out)
+        hso = out["hookSpecificOutput"]
+        self.assertEqual(hso["hookEventName"], "PreToolUse")
+        self.assertEqual(hso["permissionDecision"], "deny")
+        reason = hso["permissionDecisionReason"]
+        self.assertIn("<user-interjection", reason)
+        self.assertIn('source="cli"', reason)  # added through the CLI wrapper
+        self.assertIn("别改测试文件，只改源码", reason)
+        self.assertIn("Edit", reason)
+        self.assertIn("重新规划", reason)
+        st = self.state()
+        self.assertIn(e["id"], st["sessions"]["sess-A"]["consumed"])
+
+    def test_consumed_not_delivered_twice(self):
+        self.add("第一条")
+        self.assertIsNotNone(self.hook("PreToolUse", tool_name="Bash"))
+        self.assertIsNone(self.hook("PreToolUse", tool_name="Bash"))
+        self.assertIsNone(self.hook("PreToolUse", tool_name="Read"))
+        fired = [e for e in self.events() if e.get("event") == "hook.fired"]
+        self.assertEqual([e["outcome"] for e in fired], ["deny", "none", "none"])
+
+    def test_new_session_gets_pending_again(self):
+        self.add("给 A 的插话")
+        out_a = self.hook("PreToolUse", tool_name="Bash", session_id="sess-A")
+        self.assertIsNotNone(out_a)
+        out_b = self.hook("PreToolUse", tool_name="Bash", session_id="sess-B")
+        self.assertIsNotNone(out_b, "游标按会话隔离：B 会话没见过这条，应再次注入")
+        self.assertIn("给 A 的插话", out_b["hookSpecificOutput"]["permissionDecisionReason"])
+        self.assertIsNone(self.hook("PreToolUse", tool_name="Bash", session_id="sess-A"))
+
+    def test_multiple_in_order(self):
+        e1 = self.add("先做甲")
+        time.sleep(0.02)
+        e2 = self.add("再做乙")
+        out = self.hook("PreToolUse", tool_name="Bash")
+        reason = out["hookSpecificOutput"]["permissionDecisionReason"]
+        self.assertLess(reason.index("先做甲"), reason.index("再做乙"))
+        self.assertEqual(reason.count("<user-interjection"), 2)
+        consumed = self.state()["sessions"]["sess-A"]["consumed"]
+        self.assertEqual(consumed, [e1["id"], e2["id"]])
+
+    def test_subagent_does_not_consume(self):
+        self.add("给主会话的插话")
+        out = self.hook("PreToolUse", tool_name="Bash", agent_type="general-purpose", agent_id="task-1")
+        self.assertIsNone(out)
+        self.assertEqual(self.state()["sessions"], {})
+        fired = [e for e in self.events() if e.get("event") == "hook.fired"]
+        self.assertEqual(fired[-1]["outcome"], "skip_subagent")
+        main = self.hook("PreToolUse", tool_name="Bash", agent_type="default")
+        self.assertIsNotNone(main)
+
+    def test_shipped_main_agent_cli_receives(self):
+        # product.internal.json: the default main agent is named "cli"
+        self.add("给 cli 主会话的插话")
+        out = self.hook("PreToolUse", tool_name="Bash", agent_type="cli", agent_id="store-1")
+        self.assertIsNotNone(out)
+        self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.assertEqual(len(self.state()["sessions"]["sess-A"]["consumed"]), 1)
+
+    def test_two_concurrent_hooks_consume_once(self):
+        self.add("只消费一次")
+        payload = json.dumps({"hook_event_name": "PreToolUse", "session_id": "sess-A", "tool_name": "Bash"}).encode()
+
+        def fire():
+            r = subprocess.run([PY, str(HOOK)], input=payload, capture_output=True, env=self.env, timeout=30)
+            return r.stdout.decode("utf-8", errors="replace").strip()
+
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            outs = list(ex.map(lambda _: fire(), range(2)))
+        denies = [o for o in outs if o]
+        self.assertEqual(len(denies), 1, f"并发时只能有一个 deny，实际: {outs}")
+
+
+class TestPostToolUse(HookTestBase):
+    def test_additional_context(self):
+        e = self.add("改方向 B")
+        out = self.hook("PostToolUse", tool_name="Bash", tool_response={"stdout": "ok"})
+        hso = out["hookSpecificOutput"]
+        self.assertEqual(hso["hookEventName"], "PostToolUse")
+        self.assertIn("改方向 B", hso["additionalContext"])
+        self.assertIn("之后插话", hso["additionalContext"])
+        self.assertNotIn("permissionDecision", hso)
+        self.assertIn(e["id"], self.state()["sessions"]["sess-A"]["consumed"])
+        self.assertIsNone(self.hook("PostToolUse", tool_name="Bash"))
+        self.assertEqual([x["outcome"] for x in self.events() if x.get("event") == "hook.fired"], ["inject", "none"])
+
+    def test_subagent_skipped(self):
+        self.add("x")
+        self.assertIsNone(self.hook("PostToolUse", tool_name="Bash", agent_type="general-purpose"))
+        self.assertEqual(self.state()["sessions"], {})
+
+
+class TestStop(HookTestBase):
+    def test_block(self):
+        e = self.add("还没跑测试，别收尾")
+        out = self.hook("Stop", stop_hook_active=False, last_assistant_message="done")
+        self.assertEqual(out["decision"], "block")
+        self.assertIn("还没跑测试，别收尾", out["reason"])
+        self.assertIn("不要结束回合", out["reason"])
+        self.assertIn(e["id"], self.state()["sessions"]["sess-A"]["consumed"])
+        self.assertIsNone(self.hook("Stop", stop_hook_active=True))
+        self.assertEqual([x["outcome"] for x in self.events() if x.get("event") == "hook.fired"], ["block", "none"])
+
+
+class TestUserPromptSubmit(HookTestBase):
+    def test_voids_pending(self):
+        e1 = self.add("过期插话 1")
+        time.sleep(0.01)
+        e2 = self.add("过期插话 2")
+        out = self.hook("UserPromptSubmit", prompt="我自己在对话框里说了")
+        self.assertIsNone(out)
+        st = self.state()
+        self.assertEqual(set(st["voided"]), {e1["id"], e2["id"]})
+        # 任何会话都不再收到
+        self.assertIsNone(self.hook("PreToolUse", tool_name="Bash", session_id="sess-A"))
+        self.assertIsNone(self.hook("PreToolUse", tool_name="Bash", session_id="sess-Z"))
+        fired = [x for x in self.events() if x.get("event") == "hook.fired"]
+        self.assertEqual(fired[0]["outcome"], "void")
+        self.assertEqual(fired[0]["count"], 2)
+
+    def test_no_pending_no_void(self):
+        self.assertIsNone(self.hook("UserPromptSubmit", prompt="hi"))
+        fired = [x for x in self.events() if x.get("event") == "hook.fired"]
+        self.assertEqual(fired[-1]["outcome"], "none")
+
+
+class TestBadInput(HookTestBase):
+    def test_malformed_inputs_never_fail(self):
+        cases = [b"", b"   \n", b"not json", b"[]", b"null", b'{"hook_event_name": 123}', b"\xff\xfe\x00bad"]
+        for raw in cases:
+            r = self.run_hook(None, raw=raw)
+            self.assertEqual(r.returncode, 0, f"raw={raw!r} stderr={r.stderr!r}")
+            self.assertEqual(r.stdout.strip(), b"", f"raw={raw!r} stdout={r.stdout!r}")
+
+    def test_missing_fields_ok(self):
+        r = self.run_hook({"hook_event_name": "PreToolUse"})
+        self.assertEqual(r.returncode, 0)
+        r2 = self.run_hook({"session_id": "x"})
+        self.assertEqual(r2.returncode, 0)
+
+    def test_corrupt_cursor_recovers(self):
+        (self.home / "cursor.json").write_text("{not json", encoding="utf-8")
+        (self.home / "inbox.jsonl").write_text("garbage\n" + json.dumps({"id": "a1", "ts": time.time(), "text": "有效插话", "source": "cli"}) + "\n", encoding="utf-8")
+        out = self.hook("PreToolUse", tool_name="Bash")
+        self.assertIsNotNone(out)
+        self.assertIn("有效插话", out["hookSpecificOutput"]["permissionDecisionReason"])
+
+
+class TestCli(HookTestBase):
+    def cli(self, *args):
+        r = subprocess.run([PY, str(CLI), *args], capture_output=True, env=self.env, timeout=30)
+        return r.returncode, r.stdout.decode("utf-8", errors="replace")
+
+    def test_add_list_clear_status(self):
+        rc, out = self.cli("add", "CLI 插话内容")
+        self.assertEqual(rc, 0)
+        self.assertIn("待消费 1 条", out)
+        rc, out = self.cli("list")
+        self.assertEqual(rc, 0)
+        self.assertIn("PENDING", out)
+        self.assertIn("CLI 插话内容", out)
+        rc, out = self.cli("status")
+        self.assertEqual(rc, 0)
+        self.assertIn("待消费: 1 条", out)
+        self.assertIn("events.log", out)
+        rc, out = self.cli("clear")
+        self.assertEqual(rc, 0)
+        self.assertIn("已清空 1 条", out)
+        rc, out = self.cli("list")
+        self.assertIn("voided", out)
+        self.assertIn("待消费合计: 0 条", out)
+
+    def test_add_empty_fails_cleanly(self):
+        rc, out = self.cli("add", "")
+        self.assertEqual(rc, 2)
+        self.assertIn("用法", out)
+
+    def test_unknown_command(self):
+        rc, out = self.cli("frobnicate")
+        self.assertEqual(rc, 2)
+
+    def test_add_then_hook(self):
+        self.cli("add", "来自 CLI 的插话")
+        out = self.hook("PreToolUse", tool_name="Bash")
+        self.assertIn("来自 CLI 的插话", out["hookSpecificOutput"]["permissionDecisionReason"])
+
+
+class TestSettingsMerge(unittest.TestCase):
+    CMD = "P='/usr/local/bin/python3'; [ -x \"$P\" ] || P=python; \"$P\" '/opt/interject/hooks/interject_hook.py' 2>/dev/null; exit 0"
+
+    def test_preserves_foreign_hooks_and_keys(self):
+        existing = {
+            "PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "echo other"}]}],
+            "Stop": [{"hooks": [{"type": "command", "command": "echo stop-other"}]}],
+        }
+        merged = installer.merged_hooks(existing, self.CMD)
+        self.assertEqual(merged["PreToolUse"][0]["hooks"][0]["command"], "echo other")
+        self.assertEqual(len(merged["PreToolUse"]), 2)
+        self.assertIn(installer.MARKER, merged["PreToolUse"][1]["hooks"][0]["command"])
+        self.assertEqual(merged["Stop"][0]["hooks"][0]["command"], "echo stop-other")
+        self.assertEqual(len(merged["Stop"]), 2)
+        self.assertEqual(len(merged["PostToolUse"]), 1)
+        self.assertEqual(len(merged["UserPromptSubmit"]), 1)
+        self.assertEqual(merged["PreToolUse"][1]["matcher"], "*")
+
+    def test_idempotent(self):
+        m1 = installer.merged_hooks(None, self.CMD)
+        m2 = installer.merged_hooks(m1, self.CMD)
+        self.assertEqual(json.dumps(m1, sort_keys=True), json.dumps(m2, sort_keys=True))
+
+    def test_strip_only_ours(self):
+        mixed = installer.merged_hooks(
+            {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "echo keep"}]}]}, self.CMD)
+        clean, removed = installer.strip_our_hooks(mixed)
+        self.assertEqual(removed, 4)
+        self.assertEqual(clean, {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "echo keep"}]}]})
+
+    def test_strip_all_returns_empty(self):
+        clean, removed = installer.strip_our_hooks(installer.merged_hooks(None, self.CMD))
+        self.assertEqual(removed, 4)
+        self.assertEqual(clean, {})
+
+    def test_hook_command_shape(self):
+        cmd = installer.build_hook_command(
+            r"C:\Program Files\Python312\python.exe",
+            Path(r"C:\Users\A B\.workbuddy\interrupt\app\hooks\interject_hook.py"))
+        self.assertIn("'C:/Program Files/Python312/python.exe'", cmd)
+        self.assertIn("interject_hook.py", cmd)
+        self.assertTrue(cmd.endswith("exit 0"))
+        self.assertIn("'C:/Users/A B/.workbuddy/interrupt/app/hooks/interject_hook.py'", cmd)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

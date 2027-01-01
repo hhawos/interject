@@ -1,0 +1,174 @@
+# interject
+
+在 AI agent 任务**运行期间**插一句话，把它的方向掰回来。
+
+按一个热键（默认 `Ctrl+Alt+I`），或者跑一条命令，写下「别改测试文件，只改源码」。正在跑的任务在下一个回合边界收到这句话，当作你的最新最高优先级指示：停下原方向、一句话复述、重新规划、继续。
+
+> **先说清楚它能做什么、不能做什么**
+>
+> - 光装一份 `SKILL.md` **做不到**运行中插话。本工具靠宿主提供的 hooks 在回合边界把插话注入模型上下文；`skills/interrupt/SKILL.md` 只定义模型收到之后怎么做。
+> - **不能打断正在流式生成的 thinking / 文本。** 插话在边界生效：下一次工具调用之前（拦下该调用并说明原因）、一次工具返回之后（附加提示）、或模型准备结束回合时（阻止收尾并继续）。
+> - 目前只适配了 WorkBuddy 桌面版（在 5.13.2 / Windows 上实测）。适配层是独立的，见 [Roadmap](#roadmap)。
+
+## 目录
+
+```
+README.md
+LICENSE                                  MIT
+docs/DESIGN.md                           协议与生命周期：消息格式、游标、边界、为何不能打断流式 thinking
+skills/interrupt/SKILL.md                模型侧「插话协议」：识别 <user-interjection>，立刻停、复述、重规划、继续
+adapters/workbuddy/                      WorkBuddy 适配器（Windows / macOS / Linux）
+  install.py  uninstall.py  core.py
+  hooks/interject_hook.py                hook 进程：按事件名分发 deny / additionalContext / block / void
+  bin/interject.py                       CLI：add / list / clear / status
+  widget/hotkey_popup.pyw                全局热键小窗（仅 Windows，tkinter + ctypes，无第三方依赖）
+  templates/                             interject.cmd / start_widget.vbs / 开机启动 vbs 模板
+  tests/test_hook.py  tests/test_install.py
+  README.md                              适配器细节、验证步骤、故障排查
+```
+
+## 原理（一图流）
+
+```
+  你 ──(热键小窗 / interject add)──►  inbox.jsonl   ~/.workbuddy/interrupt/
+                                          │
+       WorkBuddy 在每个边界触发 hooks ◄────┘
+         PreToolUse        有未投递插话 → deny，理由=插话原文+指令（该工具调用被拦，模型必须重规划）
+         PostToolUse       有未投递插话 → additionalContext（拼进工具结果）
+         Stop              有未投递插话 → {"decision":"block"}（不许收尾，继续干）
+         UserPromptSubmit  你在对话框亲自发消息 → 残留插话全部作废
+                                          │
+      模型读到 <user-interjection> ──► 按 skills/interrupt/SKILL.md：立刻停 → 一句话复述 → 重规划 → 继续
+```
+
+- **队列投递，不是流式中断。** 收件箱是本地 append-only JSONL，与宿主进程无关；hook 每次是一个新进程，读收件箱和游标，投递后前移游标。
+- 游标按会话隔离，每条插话对每个会话至多投递一次；`UserPromptSubmit` 或 `interject clear` 全局作废。
+- hook 永不阻断：任何异常都只记日志、退出码 0；命令末尾固定 `exit 0`。
+- 协议、状态机、并发与失败模式详见 [`docs/DESIGN.md`](docs/DESIGN.md)。
+
+## Quickstart
+
+环境：WorkBuddy 桌面版 5.13.2（Windows 实测）；Python 3.9+（在 3.13 上测试）；Windows 上 WorkBuddy 自身需要 Git Bash，hook 命令就跑在它里面。
+
+```bash
+git clone <你的仓库地址> interject && cd interject
+python adapters/workbuddy/install.py              # 写入 hooks + 技能 + 运行时
+python adapters/workbuddy/install.py --autostart  # 可选（仅 Windows）：登录时自动启动热键小窗
+```
+
+然后：
+
+1. 完全退出 WorkBuddy（托盘退出）再重新打开。
+2. 新开一个任务，让它至少调用一次工具（例如「用 Bash 跑 `echo hi`」）。
+3. 看 `~/.workbuddy/interrupt/events.log`：出现 `{"event": "hook.fired", "hook_event": "PreToolUse", ..., "outcome": "none"}` 说明 hook 已经在工作。
+4. 任务运行时按 `Ctrl+Alt+I`，输入一句明显改方向的话，回车。下一条 `hook.fired` 的 `outcome` 是 `deny`（工具调用前）或 `block`（收尾时），模型回复里应该先用一句话复述你的新指示。
+
+装了什么：
+
+| 位置 | 内容 |
+| --- | --- |
+| `~/.workbuddy/settings.json` | 合并进 4 条 hooks（`hooks` 键之外一个字节都不动；先备份为 `settings.json.bak-interrupt-<时间戳>`） |
+| `~/.workbuddy/interrupt/app/` | 运行时副本（core、hook、CLI、小窗） |
+| `~/.workbuddy/skills/interrupt/SKILL.md` | 模型侧插话协议 |
+| 数据文件 `~/.workbuddy/interrupt/` | `inbox.jsonl`、`cursor.json`、`config.json`、`events.log`（已存在的不覆盖） |
+| Windows Startup 文件夹（仅 `--autostart`） | `Interrupt Hotkey.vbs` |
+
+数据目录默认 `~/.workbuddy/interrupt`，可用环境变量 `INTERJECT_HOME` 覆盖；installer、hook、CLI、小窗共用同一套解析。
+
+## 热键与 CLI
+
+**热键小窗（仅 Windows，需要带 tkinter 的 Python）**
+
+- 启动：`wscript "%USERPROFILE%\.workbuddy\interrupt\app\widget\start_widget.vbs"`，或 `install.py --autostart` 随登录启动。
+- 按 `Ctrl+Alt+I` 弹出置顶输入框；`Enter` 发送并显示「已插话 ✓ 待消费 N 条」，`Esc` 取消。可连续写多条，按时间顺序一起注入。
+- 改热键：编辑 `~/.workbuddy/interrupt/config.json` 的 `"hotkey"`（如 `ctrl+alt+j`），重启小窗。
+- 热键被占用（err 1409）：小窗写 `widget.log` 后退出，不会崩；用 CLI。
+
+**CLI（全平台）**
+
+```bat
+"%USERPROFILE%\.workbuddy\interrupt\app\bin\interject.cmd" add "别改测试文件，只改源码"
+"%USERPROFILE%\.workbuddy\interrupt\app\bin\interject.cmd" list
+"%USERPROFILE%\.workbuddy\interrupt\app\bin\interject.cmd" clear
+"%USERPROFILE%\.workbuddy\interrupt\app\bin\interject.cmd" status
+```
+
+macOS / Linux 用 `~/.workbuddy/interrupt/app/bin/interject`，或任何平台都行：`python ~/.workbuddy/interrupt/app/bin/interject.py add "…"`。
+
+- `add`（无参数时读 stdin）、`list`（`PENDING` / `consumed` / `voided`）、`clear`（全部作废，历史保留）、`status`（待消费数、热键、小窗进程、`events.log` 尾部）。
+
+**平台降级**：热键小窗仅 Windows。macOS / Linux、或者 Windows 上找不到带 tkinter 的 Python 时，`install.py` 不报错，打印提示并降级为纯 CLI 模式；`--autostart` 也只在 Windows 生效。
+
+## 限制（如实）
+
+- **不能打断正在流式生成的 thinking / 文本**；插话只在回合边界生效：下一个工具调用前、一次工具返回后、回合结束前。机理见 [`docs/DESIGN.md`](docs/DESIGN.md) 第 7 节。
+- 整个回合都不调用工具且已经结束时，插话留在收件箱，等该会话下一次边界；你在对话框里直接发新消息会让残留插话作废。
+- 你手动点「停止」时，引擎会丢弃 `Stop` hook 的 block，插话留在队列，等下次工具调用再注入。
+- **子代理不消费也不接收插话**（子代理事件带父会话 id，让它消费会吞掉消息）；纠正发生在主会话的下一步。
+- 作废是全局的：任意会话里你在对话框发新消息，都会作废当前所有待消费插话。
+- hook 每次调用是一个新 Python 进程。经 Git Bash 实测 8 次为 209–253 ms（中位 217 ms），空闲后首次最高约 0.5 s，这笔开销加到每个工具调用上。介意的话可以在 `settings.json` 里删掉 `hooks.PostToolUse`，或只在需要时安装。
+- 注入文本是提示，不是硬约束：模型偶尔会无视「立刻停」。重新插一条更明确的通常管用。
+- Windows 上依赖 Git Bash；hook 命令里写的是安装时选中的 Python 绝对路径，换 / 升级 Python 后要重跑 `install.py`。
+- 只在 WorkBuddy 桌面版 5.13.2（Windows）实测。macOS / Linux 的路径解析与命令拼接有单测，但没有在真实宿主上跑过。
+
+## 安全说明
+
+- 全部本地：不联网、不上传、无遥测。hook 只读写数据目录里的文件。
+- **安装会修改 `~/.workbuddy/settings.json`**：只在 `hooks` 键下追加 4 条指向 `interject_hook.py` 的条目，其余键和别人的 hooks 原样保留；改前备份为 `settings.json.bak-interrupt-<时间戳>`，写入临时文件并重新解析校验后再原子替换，失败回滚到原始字节。卸载（`uninstall.py`）只移除带 `interject_hook.py` 的条目，同样先备份。
+- 插话原文会进入模型上下文，等价于你自己发的消息；`inbox.jsonl` 存的是你的原话，共享机器上注意家目录权限。`events.log` 只记元数据（长度、id、outcome、工具名），不记正文。
+- hook 命令只执行那条 python 脚本并以 `exit 0` 结尾，不拼接用户输入；路径在安装时单引号转义（含空格与单引号）。
+- 收件箱建议只写给你的 agent 的话；任何能写你数据目录的本地进程都能伪造插话，这超出了本工具能防的范围。
+
+## 卸载
+
+```bash
+python adapters/workbuddy/uninstall.py          # 移除 hooks、技能、运行时、Startup 启动项；保留数据
+python adapters/workbuddy/uninstall.py --purge  # 连收件箱、游标、日志一起删
+```
+
+卸载后重启 WorkBuddy 生效。想手工恢复 settings：把 `~/.workbuddy/settings.json.bak-interrupt-*` 覆盖回去。
+
+## 常见问题
+
+**Q：装完 `events.log` 里一直没有 `hook.fired`？**
+重启 WorkBuddy 再试；确认 `~/.workbuddy/settings.json` 的 `hooks.PreToolUse` 还在（WorkBuddy 退出时可能把文件写回旧内容，重跑 `install.py` 即可）；再到 `~/.workbuddy/logs/` 里搜 `[HookExecutor] spawn` 或 `Hook`，看引擎有没有尝试执行 hook 命令。
+
+**Q：`hook.fired` 有，但 `outcome` 总是 `none`？**
+插话没写进收件箱（`interject list` 看），或者写插话的会话不是主会话（日志里看 `skip_subagent`）。给主会话换了自定义 agent 名的话，在 `config.json` 加 `"main_agent_types": ["你的名字", "cli"]`。
+
+**Q：按热键没反应？**
+`interject status` 看「小窗进程」是否存活；看 `~/.workbuddy/interrupt/widget.log` 最后几行；热键被占用就改用 CLI。非 Windows 没有小窗。
+
+**Q：模型收到了插话却继续原方向？**
+确认 `~/.workbuddy/skills/interrupt/SKILL.md` 存在（重跑 `install.py` 会写上）；再插一条更明确、更短的。
+
+**Q：为什么不能像聊天那样直接打断它？**
+宿主没有提供往运行中的回合插入用户消息的接口；本工具只能用宿主 hooks 在边界投递。详见 [`docs/DESIGN.md`](docs/DESIGN.md) 第 1、7 节。
+
+**Q：会不会把别的程序的 hooks 弄坏？**
+不会。合并时保留其它所有键和 hooks；只认命令里含 `interject_hook.py` 的条目。卸载同样只删这些。
+
+**Q：怎么跑测试？**
+仓库根目录：`python -m unittest discover -s adapters/workbuddy/tests -v`。全部用临时 `INTERJECT_HOME`，不碰真实数据。
+
+## Roadmap
+
+- `adapters/dsh/`：DeepSeek Harness 插件适配（规划中，本仓库暂未包含）。
+- 更多宿主适配：任何支持「工具前拦截 / 工具后附言 / 收尾拦截 / 用户输入」四类事件的 hooks 引擎都可以按 `adapters/workbuddy/` 的形状接入，模型侧协议（`skills/interrupt/SKILL.md`）不需要改。
+
+## English (short)
+
+**interject** lets you cut into a running AI agent turn with a one-line correction. You write the correction through a global hotkey popup (Windows, `Ctrl+Alt+I`) or a tiny CLI; a host hook delivers it at the next turn boundary as a `<user-interjection>` message, and the bundled skill tells the model to stop, restate the new direction, replan and continue.
+
+Honest scope:
+
+- A `SKILL.md` alone cannot do this. Delivery relies on host hooks (`PreToolUse` deny, `PostToolUse` additionalContext, `Stop` block, `UserPromptSubmit` void).
+- It cannot interrupt a streaming response or in-progress thinking. Injections take effect at tool boundaries or before the agent ends its turn.
+- Only the WorkBuddy desktop adapter (tested on 5.13.2, Windows) ships today. The hotkey widget is Windows-only; on other platforms or without tkinter, installation degrades gracefully to CLI-only.
+- Installing edits `~/.workbuddy/settings.json` (hooks key only, backed up first, fully reversible with `uninstall.py`).
+
+Install: `python adapters/workbuddy/install.py`, restart WorkBuddy, then use the hotkey or `interject add "..."`. Design notes: [`docs/DESIGN.md`](docs/DESIGN.md). Tests: `python -m unittest discover -s adapters/workbuddy/tests -v`.
+
+## License
+
+MIT © hhawos

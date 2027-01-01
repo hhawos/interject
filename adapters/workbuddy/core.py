@@ -1,0 +1,379 @@
+"""interject: shared inbox / cursor / event-log helpers.
+
+Data dir: ~/.workbuddy/interrupt (override with the INTERJECT_HOME env var).
+Layout:
+  inbox.jsonl   append-only user interjections  {"id","ts","text","source"}
+  cursor.json   per-session consumed ids + globally voided ids
+  config.json   {"hotkey": "ctrl+alt+i"}
+  events.log    jsonl audit trail (hook / cli / widget)
+  app/          installed runtime copy (core.py, hooks/, bin/, widget/)
+"""
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+import time
+import uuid
+from datetime import datetime
+from pathlib import Path
+
+INBOX = "inbox.jsonl"
+STATE = "cursor.json"
+CONFIG = "config.json"
+EVENTS = "events.log"
+MAX_INBOX = 1000
+MAX_EVENT_BYTES = 512 * 1024
+MAX_KEEP_IDS = 800
+
+
+def data_dir() -> Path:
+    env = os.environ.get("INTERJECT_HOME", "").strip()
+    if env:
+        return Path(env)
+    return Path.home() / ".workbuddy" / "interrupt"
+
+
+def app_dir() -> Path:
+    return Path(__file__).resolve().parent
+
+
+def now_iso(ts: float | None = None) -> str:
+    return datetime.fromtimestamp(ts if ts is not None else time.time()).astimezone().isoformat(timespec="seconds")
+
+
+def _atomic_write(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _append_line(path: Path, line: str, retries: int = 40) -> None:
+    """Append one line. Retries briefly on Windows sharing violations."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = (line + "\n").encode("utf-8")
+    last = None
+    for _ in range(retries):
+        try:
+            fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_APPEND)
+            try:
+                os.write(fd, data)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            return
+        except PermissionError as e:  # another process holds the file
+            last = e
+            time.sleep(0.01)
+        except OSError as e:
+            last = e
+            time.sleep(0.01)
+    if last:
+        raise last
+
+
+class FileLock:
+    """Tiny cross-process lock (exclusive-create lock file, stale after `stale` s)."""
+
+    def __init__(self, path: Path, timeout: float = 0.6, stale: float = 5.0):
+        self.path = path
+        self.timeout = timeout
+        self.stale = stale
+        self.held = False
+
+    def __enter__(self):
+        deadline = time.monotonic() + self.timeout
+        while True:
+            try:
+                fd = os.open(str(self.path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                os.write(fd, str(os.getpid()).encode("ascii"))
+                os.close(fd)
+                self.held = True
+                return self
+            except FileExistsError:
+                try:
+                    if time.time() - self.path.stat().st_mtime > self.stale:
+                        os.unlink(self.path)
+                        continue
+                except OSError:
+                    pass
+                if time.monotonic() >= deadline:
+                    return self  # proceed lock-less rather than hang the hook
+                time.sleep(0.01)
+            except OSError:
+                return self
+
+    def __exit__(self, *exc):
+        if self.held:
+            try:
+                os.unlink(self.path)
+            except OSError:
+                pass
+            self.held = False
+        return False
+
+
+def lock_path() -> Path:
+    return data_dir() / "state.lock"
+
+
+# ----------------------------------------------------------------- inbox
+
+def load_inbox() -> list[dict]:
+    path = data_dir() / INBOX
+    out: list[dict] = []
+    seen: set[str] = set()
+    try:
+        raw = path.read_bytes().decode("utf-8", errors="replace")
+    except OSError:
+        return out
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        mid = obj.get("id")
+        text = obj.get("text")
+        if not isinstance(mid, str) or not isinstance(text, str) or not text.strip():
+            continue
+        if mid in seen:
+            continue
+        seen.add(mid)
+        out.append({
+            "id": mid,
+            "ts": float(obj.get("ts") or 0.0),
+            "text": text,
+            "source": obj.get("source") if isinstance(obj.get("source"), str) else "unknown",
+        })
+    out.sort(key=lambda m: (m["ts"], m["id"]))
+    return out
+
+
+def new_entry(text: str, source: str, ts: float | None = None) -> dict:
+    return {
+        "id": uuid.uuid4().hex[:12],
+        "ts": time.time() if ts is None else ts,
+        "text": text,
+        "source": source,
+    }
+
+
+def add_interjection(text: str, source: str = "cli") -> dict:
+    text = text.strip()
+    if not text:
+        raise ValueError("empty interjection text")
+    entry = new_entry(text, source)
+    path = data_dir() / INBOX
+    _append_line(path, json.dumps(entry, ensure_ascii=False))
+    _trim_inbox(path)
+    log_event({"event": "inbox.add", "id": entry["id"], "source": source, "len": len(text)})
+    return entry
+
+
+def _trim_inbox(path: Path) -> None:
+    try:
+        with FileLock(lock_path(), timeout=0.4):
+            lines = [ln for ln in path.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+            if len(lines) <= MAX_INBOX:
+                return
+            _atomic_write(path, "\n".join(lines[-MAX_INBOX:]) + "\n")
+    except OSError:
+        pass
+
+
+# ----------------------------------------------------------------- state
+
+def default_state() -> dict:
+    return {"version": 1, "voided": [], "sessions": {}}
+
+
+def load_state() -> dict:
+    path = data_dir() / STATE
+    try:
+        obj = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(obj, dict):
+            raise ValueError("bad state")
+    except (OSError, ValueError):
+        return default_state()
+    st = default_state()
+    voided = obj.get("voided")
+    if isinstance(voided, list):
+        st["voided"] = [x for x in voided if isinstance(x, str)]
+    sessions = obj.get("sessions")
+    if isinstance(sessions, dict):
+        for sid, rec in sessions.items():
+            if not isinstance(sid, str) or not isinstance(rec, dict):
+                continue
+            consumed = rec.get("consumed")
+            st["sessions"][sid] = {
+                "consumed": [x for x in consumed if isinstance(x, str)] if isinstance(consumed, list) else [],
+                "updated": float(rec.get("updated") or 0.0),
+            }
+    return st
+
+
+def save_state(st: dict) -> None:
+    st["voided"] = st.get("voided", [])[-MAX_KEEP_IDS:]
+    sessions = st.get("sessions", {})
+    for sid, rec in sessions.items():
+        rec["consumed"] = rec.get("consumed", [])[-MAX_KEEP_IDS:]
+    if len(sessions) > 60:
+        keep = sorted(sessions.items(), key=lambda kv: kv[1].get("updated", 0.0))[-60:]
+        st["sessions"] = dict(keep)
+    _atomic_write(data_dir() / STATE, json.dumps(st, ensure_ascii=False, indent=1))
+
+
+def consumed_set(st: dict, sid: str) -> set[str]:
+    return set(st.get("sessions", {}).get(sid, {}).get("consumed", []))
+
+
+def pending_for(st: dict, sid: str, inbox: list[dict] | None = None) -> list[dict]:
+    """Entries not voided and not yet consumed by this session.
+
+    No cursor for sid -> every non-voided entry counts as pending (first injection).
+    """
+    inbox = load_inbox() if inbox is None else inbox
+    voided = set(st.get("voided", []))
+    consumed = consumed_set(st, sid)
+    return [m for m in inbox if m["id"] not in voided and m["id"] not in consumed]
+
+
+def mark_consumed(st: dict, sid: str, ids: list[str]) -> None:
+    sessions = st.setdefault("sessions", {})
+    rec = sessions.setdefault(sid, {"consumed": [], "updated": 0.0})
+    cur = rec.setdefault("consumed", [])
+    have = set(cur)
+    for i in ids:
+        if i not in have:
+            cur.append(i)
+            have.add(i)
+    rec["updated"] = time.time()
+
+
+def void_pending() -> list[str]:
+    """Void every entry that is still pending anywhere. Returns voided ids."""
+    with FileLock(lock_path(), timeout=1.0) as lk:
+        st = load_state()
+        inbox = load_inbox()
+        voided = set(st.get("voided", []))
+        any_consumed: set[str] = set()
+        for rec in st.get("sessions", {}).values():
+            any_consumed.update(rec.get("consumed", []))
+        ids = [m["id"] for m in inbox if m["id"] not in voided and m["id"] not in any_consumed]
+        if ids:
+            st.setdefault("voided", []).extend(ids)
+            save_state(st)
+        _ = lk
+        return ids
+
+
+def clear_all() -> int:
+    """Forget everything: inbox emptied, state reset. Returns removed entry count."""
+    d = data_dir()
+    with FileLock(lock_path(), timeout=1.0):
+        n = len(load_inbox())
+        _atomic_write(d / INBOX, "")
+        save_state(default_state())
+        return n
+
+
+# ----------------------------------------------------------------- config
+
+DEFAULT_HOTKEY = "ctrl+alt+i"
+
+
+def load_config() -> dict:
+    cfg = {"hotkey": DEFAULT_HOTKEY}
+    try:
+        obj = json.loads((data_dir() / CONFIG).read_text(encoding="utf-8"))
+        if isinstance(obj, dict) and isinstance(obj.get("hotkey"), str) and obj["hotkey"].strip():
+            cfg["hotkey"] = obj["hotkey"].strip()
+    except (OSError, ValueError):
+        pass
+    return cfg
+
+
+# ----------------------------------------------------------------- events
+
+def log_event(obj: dict) -> None:
+    rec = {"ts": now_iso(), "ts_epoch": round(time.time(), 3)}
+    rec.update(obj)
+    path = data_dir() / EVENTS
+    try:
+        if path.exists() and path.stat().st_size > MAX_EVENT_BYTES:
+            try:
+                os.replace(path, path.with_suffix(".log.1"))
+            except OSError:
+                pass
+        _append_line(path, json.dumps(rec, ensure_ascii=False))
+    except OSError:
+        pass
+
+
+def read_events(limit: int = 20) -> list[dict]:
+    path = data_dir() / EVENTS
+    out: list[dict] = []
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return out
+    for ln in lines[-limit:]:
+        try:
+            obj = json.loads(ln)
+        except ValueError:
+            continue
+        if isinstance(obj, dict):
+            out.append(obj)
+    return out
+
+
+# ----------------------------------------------------------------- pid
+
+def pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if os.name != "nt":
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        except OSError:
+            return False
+        return True
+    try:
+        import ctypes
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        h = ctypes.windll.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not h:
+            return False
+        code = ctypes.c_ulong(0)
+        ok = ctypes.windll.kernel32.GetExitCodeProcess(h, ctypes.byref(code))
+        ctypes.windll.kernel32.CloseHandle(h)
+        return bool(ok) and code.value == 259  # STILL_ACTIVE
+    except Exception:
+        return False
+
+
+def read_pid(name: str) -> int:
+    try:
+        return int((data_dir() / name).read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return 0
