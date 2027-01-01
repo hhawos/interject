@@ -130,6 +130,24 @@ rem Windows
 - `clear`：把所有待消费插话标为作废（历史保留）。
 - `status`：待消费数、每会话未消费数、热键配置、弹窗是否在跑（互斥量 + pid）、`widget.log` 尾部 3 行、`events.log` 最后 10 行。
 
+## 对话框命令 `/interrupt`
+
+在 WorkBuddy 对话框直接发送 `/interrupt 别用方案B，改走A`，不用切窗口按热键：
+
+| 输入 | 结果（`UserPromptSubmit` hook 输出） | 是否进模型 |
+| --- | --- | --- |
+| `/interrupt 内容` | 写一条插话（`source="slash"`）进 `inbox.jsonl`；`{"decision":"block","reason":"已写入插话（id=…）…"}` | 否，整条 prompt 被拦下 |
+| `/interrupt`（空，或只有空白） | `{"decision":"block","reason":"插话待消费 N 条。\n用法…"}` | 否 |
+| `/interrupt list` | `block`，reason 列出待消费条目与 id | 否 |
+| `/interrupt clear` | `block`，把待消费全部作废，reason 报清掉几条 | 否 |
+| 其它任意 prompt | 无输出（和以前一样把残留插话作废） | 是，正常对话 |
+
+- 写插话**不会**作废已有待消费插话（用户不是在发新消息）；之后下一个边界（`PreToolUse` / `PostToolUse` / `Stop`）照常投递，注入文本里 `source="slash"`。
+- 内容两端成对的引号（`"…"`、`'…'`、`“…”`）会去掉；引号包起来的 `"list"` / `"clear"` 当正文，不当子命令。支持多行。`/interruptx`、`/interrupt-other`、句中出现 `/interrupt` 都按普通 prompt 处理。
+- 拦截协议出处：WorkBuddy 5.13.2 `resources/app.asar.unpacked/cli/dist/codebuddy-lite-wb.mjs` 的 `parseHookOutput`（`"block"===t.decision` → `allowed=false, blocking=true, message=t.reason`）与 `executeUserPromptSubmitHooks`（`!c.allowed` 抛 `UserPromptSubmit` 阻断，引擎记一条 `hookStatus:"blocked"` 消息到会话并当作正常结束，不调模型）。
+- 同名技能：已安装的 `interrupt` 技能与命令同名。实测引擎（`handleSkillSlashCommand`）会先把 `/interrupt 内容` 展开成「技能正文 + `<command-message>interrupt</command-message> <command-name>/interrupt</command-name> <command-args>内容</command-args>`」再触发 `UserPromptSubmit`。hook 同时认原始形态和展开形态：只要 prompt 里有 `<command-name>/interrupt</command-name>`，就取 `<command-args>` 作为内容并 `block` 整条，技能正文不会进模型。`events.log` 里该字段记为 `form=skill`（原始形态 `form=raw`）。
+- 已知限制（如实）：hook 端协议与输出已在包内代码核实、并用管道实测；桌面端「回合运行中输入框能否发送」取决于 WorkBuddy UI（有的版本运行中会把消息排队到回合结束才提交），那一步没有自动化端到端验证。如果发送被排队，`/interrupt` 会在排队消息真正提交时才写收件箱（那时本回合多半已结束），此时改用热键 / `interject add`。
+
 ## Hook 行为（`~/.workbuddy/settings.json` → `hooks`）
 
 | 事件 | matcher | 有待消费插话时 | 游标 |
@@ -137,7 +155,7 @@ rem Windows
 | `PreToolUse` | `*` | `{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"<插话全文+指令>"}}` | 前移 |
 | `PostToolUse` | `*` | `{"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":"<插话全文+指令>"}}` | 前移 |
 | `Stop` | 无 | `{"decision":"block","reason":"<插话全文+指令>"}` | 前移 |
-| `UserPromptSubmit` | 无 | 无输出；把当时所有待消费插话标为作废 | 作废 |
+| `UserPromptSubmit` | 无 | prompt 是 `/interrupt …`（原始或技能展开形态）→ `{"decision":"block","reason":"…"}`，按子命令写收件箱 / 报状态 / 列表 / 清空；否则无输出，把当时所有待消费插话标为作废 | 仅普通 prompt 作废 |
 
 - 无插话时：无输出、退出码 0。
 - 注入文本形如 `<user-interjection ts="2026-01-01T12:00:00+08:00" source="hotkey">用户在你执行 Edit 之前插话（最高优先级，立即照做）：别改测试文件</user-interjection>` 后跟一句明确指令；多条按时间升序各包一层。
@@ -149,7 +167,7 @@ rem Windows
 
 ## 数据文件
 
-- `events.log` 里每次 hook 调用一行 `hook.fired`：`hook_event`、`session_id`、`tool`、`outcome`（`deny` / `inject` / `block` / `void` / `none` / `skip_subagent`）、`count`、`ids`。>512 KB 轮转为 `events.log.1`。
+- `events.log` 里每次 hook 调用一行 `hook.fired`：`hook_event`、`session_id`、`tool`、`outcome`（`deny` / `inject` / `block` / `void` / `none` / `skip_subagent` / `slash_add` / `slash_status` / `slash_list` / `slash_clear`）、`count`、`ids`（`/interrupt` 写插话时 `form` 为 `raw` 或 `skill`）。>512 KB 轮转为 `events.log.1`。
 - `widget.log`：弹窗事件 `popup.start`、`popup.submit`、`popup.cancel`、`popup.exit`（含 `reason`）、`popup.already_running`、`popup.tk.missing`。弹窗开着时才存在 `widget.pid`。
 - `install.log`：每次安装 / 卸载结果。
 
@@ -160,11 +178,13 @@ rem Windows
 3. 重启 WorkBuddy，新开一个任务让它至少调用一次工具（例如「用 Bash 跑 `echo hi`」）。
 4. 打开 `~/.workbuddy/interrupt/events.log`，应看到 `{"event": "hook.fired", "hook_event": "PreToolUse", ..., "outcome": "none"}`，说明 hook 已被引擎调用。
 5. 任务运行中按 `Ctrl+Alt+I` 输入一句明显改变方向的话（例如「停，改用一个 Python 脚本重新做」），或 `interject add "..."`；下一条 `hook.fired` 的 `outcome` 应为 `deny`（工具前）或 `block`（收尾时），模型回复中应出现一句话复述新方向。
+6. 对话框命令：直接发送 `/interrupt 别用方案B，改走A`。对话里应出现一条被拦下的提示（含 `id=…，待消费 N 条`）而不是模型回复；`interject list` 能看到 `PENDING` 且 `source=slash`，`events.log` 记 `outcome=slash_add`。再发 `/interrupt` 看状态与用法。
 
 ## 限制（如实）
 
 - **不能打断正在流式生成的 thinking / 文本**。WorkBuddy 桌面端没有「运行中往对话框插话」的能力，插话只在边界生效：下一个工具调用前、一次工具返回后、回合结束前。
 - 如果 agent 整个回合不调用任何工具并且已经结束，插话留在收件箱，等该会话下一次工具调用或结束边界才注入；如果用户在对话框里直接发了新消息，残留插话被 `UserPromptSubmit` 作废，不会重复或过期注入。
+- `/interrupt` 与热键、CLI 走同一条收件箱与边界：它拦下的是「提交后」的 prompt，不能打断正在流式生成 thinking / 文本；空闲时写入的插话没有回合可注入，下一条普通消息会把它作废。桌面端运行中能否在输入框发送 `/interrupt` 没有自动化端到端验证（见上一节「已知限制」）。
 - `Stop` hook 只在正常完成（`stopReason=completed`）时能把回合拉回来继续；用户手动点停止（interrupted / cancelled）时引擎会丢弃 `Stop` block，这时插话留在队列里，下次该会话工具调用时注入。
 - 作废是全局的：任意会话里用户在对话框发新消息，都会作废当前所有待消费插话。
 - 子代理不消费也不接收插话（见上）。

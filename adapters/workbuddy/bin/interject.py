@@ -42,13 +42,7 @@ def _setup_stdout() -> None:
 
 
 def pending_all() -> list[dict]:
-    st = core.load_state()
-    inbox = core.load_inbox()
-    voided = set(st.get("voided", []))
-    consumed_any: set[str] = set()
-    for rec in st.get("sessions", {}).values():
-        consumed_any.update(rec.get("consumed", []))
-    return [m for m in inbox if m["id"] not in voided and m["id"] not in consumed_any]
+    return core.pending_all()
 
 
 def cmd_add(args: list[str]) -> int:

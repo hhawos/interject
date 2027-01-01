@@ -31,7 +31,7 @@
 | `id` | 12 位十六进制随机串，投递与作废的唯一键 |
 | `ts` | epoch 秒（float），多条按 `(ts, id)` 升序投递 |
 | `text` | 用户原文，已 `strip()`，不允许空 |
-| `source` | `hotkey` / `cli` / 其它调用方自定义 |
+| `source` | `hotkey` / `cli` / `slash`（对话框 `/interrupt` 命令）/ 其它调用方自定义 |
 
 读取时容错：坏行跳过、重复 id 只取第一条、空 text 丢弃、超过 1000 行时裁剪最旧的。裁剪由 `add_interjection` 在加锁后执行。
 
@@ -86,9 +86,27 @@
 | `PreToolUse` | `*` | `{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"<注入文本>"}}` | 前移 |
 | `PostToolUse` | `*` | `{"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":"<注入文本>"}}` | 前移 |
 | `Stop` | 无 | `{"decision":"block","reason":"<注入文本>"}` | 前移 |
-| `UserPromptSubmit` | 无 | 无输出；把当时所有待投递插话写入 `voided` | 作废 |
+| `UserPromptSubmit` | 无 | prompt 是 `/interrupt …`（原始文本或技能展开形态）时输出 `{"decision":"block","reason":"…"}` 并写收件箱 / 报状态；否则无输出，把当时所有待投递插话写入 `voided` | 仅普通 prompt 作废 |
 
-没有待投递插话时：无输出、退出码 0。
+没有待投递插话时：无输出、退出码 0（`/interrupt` 命令除外，它总会 `block`）。
+
+### 对话框命令 `/interrupt`（UserPromptSubmit 拦截）
+
+除了热键和 CLI，用户在 WorkBuddy 对话框直接发 `/interrupt 别用方案B，改走A`：
+
+| 输入 | 行为 | stdout |
+| --- | --- | --- |
+| `/interrupt 内容` | `add_interjection(内容, source="slash")` | `{"decision":"block","reason":"已写入插话（id=…，待消费 N 条）…"}` |
+| `/interrupt` | 只读：待消费条数 + 用法 | `{"decision":"block","reason":"插话待消费 N 条。\n用法…"}` |
+| `/interrupt list` | 只读：列出待消费（最多 10 条） | `{"decision":"block","reason":"…"}` |
+| `/interrupt clear` | `void_pending()` | `{"decision":"block","reason":"已清空 N 条待消费插话。"}` |
+| 其它 prompt | 原有行为：作废所有待消费 | 无输出 |
+
+协议依据（WorkBuddy 5.13.2，`resources/app.asar.unpacked/cli/dist/codebuddy-lite-wb.mjs`）：`parseHookOutput` 把 `{"decision":"block","reason":…}` 解析为 `allowed=false, blocking=true, message=reason`；`executeUserPromptSubmitHooks` 在 `!c.allowed` 时抛 `UserPromptSubmit` 阻断异常；`addHistory` 捕获后调 `recordHookBlockedMessage` 往会话写一条 `hookStatus:"blocked"` 的消息（内容就是 `reason`，用户看得到），`AgentController` 把该异常当作正常结束（`UserPromptSubmit hook blocked the prompt — treating as normal completion (cc-aligned)`），模型不会被调用，prompt 不进历史。`hookSpecificOutput.additionalContext` 不用于此命令。
+
+同名技能展开：已安装技能 `interrupt` 与命令同名，`handleSkillSlashCommand` 在 hook 之前把 `/interrupt 内容` 改写成「技能正文 + `<command-message>interrupt</command-message> <command-name>/interrupt</command-name> <command-args>内容</command-args>`」。所以 hook 同时认两种形态：prompt 里出现 `<command-name>/interrupt</command-name>` 就取 `<command-args>` 作内容（`form=skill`），否则看去掉 `<user_query>` 包装后的文本是否以 `/interrupt` 加空白开头（`form=raw`）。整条 prompt（含技能正文）被 `block`，不会进模型。
+
+语义取舍：`/interrupt` 写入**不**作废已有待消费插话（用户并没有发出新的对话指示）；命令本身不投递、不消费游标；内容两端成对引号去掉（引号包住的 `list` / `clear` 当正文）。
 
 ### 注入文本
 
@@ -130,8 +148,12 @@
         │       └─ 取 pending_for(sid) → 生成注入文本 → mark_consumed(sid, ids) → 输出 JSON
         │                                                       status = consumed（对 sid）
         │
-        ├── 用户在对话框直接发消息（UserPromptSubmit）
+        ├── 用户在对话框直接发消息（UserPromptSubmit，非 /interrupt）
         │       └─ 所有 pending 写入 voided                status = voided（所有会话）
+        │
+        ├── 用户在对话框发 `/interrupt 内容`（UserPromptSubmit，被拦下，不进模型）
+        │       └─ add_interjection(内容, source="slash")  → 整条 prompt block
+        │                                                  status = pending（下一步边界照常投递）
         │
         └── 用户跑 `interject clear`（void_pending）
                 └─ 同上
@@ -182,6 +204,7 @@
 ## 8. 已知限制与取舍
 
 - **用户手动点停止**（interrupted / cancelled）：引擎会丢弃 `Stop` hook 的 block，插话留在队列里，等该会话下一次工具调用或回合边界再投递。
+- **`/interrupt` 依赖 UserPromptSubmit 拦截**：它拦的是已提交的 prompt，打断不了流式生成；空闲时发 `/interrupt` 没有回合可注入，下一条普通消息会把它作废。桌面端运行中能否在输入框发送未经自动化端到端验证（hook 侧协议已在 5.13.2 包里核实并用管道实测）；若 UI 把运行中发的消息排队到回合结束才提交，应改用热键 / `interject add`。
 - **整个回合不调用工具**：插话只能等下一次边界；若用户直接发新消息则被作废。
 - **子代理**不消费、也不接收插话（见 §3 子代理隔离）。后台子代理跑的步骤不会被插话纠正；纠正发生在主会话的下一步。
 - **每次 hook 是一个新 python 进程**：用 `-S` 跳过 site 加速，实测经 Git Bash 约 209–253 ms（中位 217 ms），空闲后首次最高约 0.5 s。这笔开销加到每个工具调用上；不需要时可在 `settings.json` 里删掉 `hooks.PostToolUse` 或卸载。

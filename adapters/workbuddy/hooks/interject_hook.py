@@ -8,11 +8,13 @@ Events handled:
   PreToolUse        pending interjections -> permissionDecision deny + reason
   PostToolUse       pending interjections -> additionalContext (no block)
   Stop              pending interjections -> {"decision":"block","reason":...}
-  UserPromptSubmit  void every still-pending interjection (user typed instead)
+  UserPromptSubmit  `/interrupt ...` slash command -> write inbox, block prompt
+                    any other prompt -> void every still-pending interjection
 """
 from __future__ import annotations
 
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -93,6 +95,104 @@ def where_post(tool: str) -> str:
 
 WHERE_STOP = "用户在你结束回合之前插话（最高优先级，立即照做）"
 
+# /interrupt slash command (UserPromptSubmit). The installed `interrupt` skill has
+# the same name, so WorkBuddy expands `/interrupt ...` into the skill text plus
+# `<command-message>interrupt</command-message> <command-name>/interrupt</command-name>
+#  <command-args>...</command-args>` before UserPromptSubmit fires. Match both shapes.
+SLASH_CMD = "/interrupt"
+CMD_NAME_RE = re.compile(r"<command-name>\s*" + re.escape(SLASH_CMD) + r"\s*</command-name>")
+ARGS_TAG_RE = re.compile(r"<command-args>([\s\S]*?)</command-args>")
+USER_QUERY_RE = re.compile(r"<user_query>([\s\S]*?)</user_query>")
+QUOTE_PAIRS = {'"': '"', "'": "'", "“": "”", "‘": "’"}
+
+
+def unquote_args(args: str) -> tuple[str, bool]:
+    """Strip one pair of quotes that wraps the whole text. Returns (text, was_quoted)."""
+    a = args.strip()
+    if len(a) >= 2 and QUOTE_PAIRS.get(a[0]) == a[-1]:
+        inner = a[1:-1]
+        if a[0] not in inner and a[-1] not in inner:
+            return inner.strip(), True
+    return a, False
+
+
+def parse_interrupt_command(raw: str) -> tuple[str, bool, str] | None:
+    """Return (args, quoted, form) when the prompt is the /interrupt command, else None.
+
+    form is "skill" for the WorkBuddy-expanded shape and "raw" for text starting with /interrupt.
+    """
+    text = (raw or "").strip()
+    if not text:
+        return None
+    if CMD_NAME_RE.search(text):
+        m = ARGS_TAG_RE.search(text)
+        args, quoted = unquote_args(m.group(1) if m else "")
+        return args, quoted, "skill"
+    m = USER_QUERY_RE.search(text)
+    cand = (m.group(1) if m else text).strip()
+    if cand == SLASH_CMD:
+        return "", False, "raw"
+    if cand.startswith(SLASH_CMD) and len(cand) > len(SLASH_CMD) and cand[len(SLASH_CMD)].isspace():
+        args, quoted = unquote_args(cand[len(SLASH_CMD):])
+        return args, quoted, "raw"
+    return None
+
+
+def slash_usage() -> str:
+    hotkey = core.load_config().get("hotkey") or core.DEFAULT_HOTKEY
+    return (
+        "用法：\n"
+        "  /interrupt 内容      写入一条插话，给当前正在运行的回合在下一个边界处理\n"
+        "  /interrupt list      查看待消费插话\n"
+        "  /interrupt clear     清空待消费插话\n"
+        f"也可以用热键 {hotkey}（开始菜单快捷方式）或 interject add \"…\"。"
+    )
+
+
+def handle_slash(args: str, quoted: bool, form: str, sid: str) -> None:
+    """UserPromptSubmit for `/interrupt ...`: never reaches the model, always blocks."""
+    key = "" if quoted else args.strip().lower()
+
+    if key == "list":
+        pend = core.pending_all()
+        if pend:
+            lines = [f"待消费插话 {len(pend)} 条（按时间升序）："]
+            for m in pend[-10:]:
+                t = " ".join(str(m["text"]).split())
+                if len(t) > 60:
+                    t = t[:60] + "…"
+                lines.append(f"  {m['id']} ({m['source']}) {t}")
+            reason = "\n".join(lines)
+        else:
+            reason = "没有待消费插话。"
+        log(event="hook.fired", hook_event="UserPromptSubmit", session_id=sid, outcome="slash_list", count=len(pend))
+        emit({"decision": "block", "reason": reason})
+        return
+
+    if key == "clear":
+        ids = core.void_pending()
+        log(event="hook.fired", hook_event="UserPromptSubmit", session_id=sid, outcome="slash_clear", count=len(ids))
+        emit({"decision": "block", "reason": f"已清空 {len(ids)} 条待消费插话。" + ("" if ids else "\n" + slash_usage())})
+        return
+
+    if not args:
+        pend = core.pending_all()
+        reason = f"插话待消费 {len(pend)} 条。\n" + slash_usage()
+        log(event="hook.fired", hook_event="UserPromptSubmit", session_id=sid, outcome="slash_status", count=len(pend))
+        emit({"decision": "block", "reason": reason})
+        return
+
+    entry = core.add_interjection(args, source="slash")
+    n = len(core.pending_all())
+    reason = (
+        f"已写入插话（id={entry['id']}，待消费 {n} 条），没有作为对话发给模型。\n"
+        "它会在当前回合的下一个边界注入：下一次工具调用前、一次工具返回后、或回合收尾前。"
+        "若当前没有回合在运行，它留在收件箱里。"
+    )
+    log(event="hook.fired", hook_event="UserPromptSubmit", session_id=sid, outcome="slash_add",
+        count=n, ids=[entry["id"]], form=form)
+    emit({"decision": "block", "reason": reason})
+
 
 def handle(data: dict) -> None:
     event = str(data.get("hook_event_name") or "")
@@ -103,16 +203,18 @@ def handle(data: dict) -> None:
     if event not in ("PreToolUse", "PostToolUse", "Stop", "UserPromptSubmit"):
         return
 
+    if event == "UserPromptSubmit":
+        cmd = parse_interrupt_command(str(data.get("prompt") or ""))
+        if cmd is not None:
+            handle_slash(cmd[0], cmd[1], cmd[2], sid)
+            return
+
     with core.FileLock(core.lock_path(), timeout=0.5):
         st = core.load_state()
         inbox = core.load_inbox()
 
         if event == "UserPromptSubmit":
-            voided = set(st.get("voided", []))
-            consumed_any: set[str] = set()
-            for rec in st.get("sessions", {}).values():
-                consumed_any.update(rec.get("consumed", []))
-            ids = [m["id"] for m in inbox if m["id"] not in voided and m["id"] not in consumed_any]
+            ids = [m["id"] for m in core.pending_all(st, inbox)]
             if ids:
                 st.setdefault("voided", []).extend(ids)
                 core.save_state(st)

@@ -257,6 +257,17 @@ def pending_for(st: dict, sid: str, inbox: list[dict] | None = None) -> list[dic
     return [m for m in inbox if m["id"] not in voided and m["id"] not in consumed]
 
 
+def pending_all(st: dict | None = None, inbox: list[dict] | None = None) -> list[dict]:
+    """Entries pending for every session: not voided and not consumed by any session."""
+    st = load_state() if st is None else st
+    inbox = load_inbox() if inbox is None else inbox
+    voided = set(st.get("voided", []))
+    consumed_any: set[str] = set()
+    for rec in st.get("sessions", {}).values():
+        consumed_any.update(rec.get("consumed", []))
+    return [m for m in inbox if m["id"] not in voided and m["id"] not in consumed_any]
+
+
 def mark_consumed(st: dict, sid: str, ids: list[str]) -> None:
     sessions = st.setdefault("sessions", {})
     rec = sessions.setdefault(sid, {"consumed": [], "updated": 0.0})
@@ -274,11 +285,7 @@ def void_pending() -> list[str]:
     with FileLock(lock_path(), timeout=1.0) as lk:
         st = load_state()
         inbox = load_inbox()
-        voided = set(st.get("voided", []))
-        any_consumed: set[str] = set()
-        for rec in st.get("sessions", {}).values():
-            any_consumed.update(rec.get("consumed", []))
-        ids = [m["id"] for m in inbox if m["id"] not in voided and m["id"] not in any_consumed]
+        ids = [m["id"] for m in pending_all(st, inbox)]
         if ids:
             st.setdefault("voided", []).extend(ids)
             save_state(st)

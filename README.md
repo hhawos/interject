@@ -2,7 +2,7 @@
 
 在 AI agent 任务**运行期间**插一句话，把它的方向掰回来。
 
-按一个热键（默认 `Ctrl+Alt+I`），或者跑一条命令，写下「别改测试文件，只改源码」。正在跑的任务在下一个回合边界收到这句话，当作你的最新最高优先级指示：停下原方向、一句话复述、重新规划、继续。
+按一个热键（默认 `Ctrl+Alt+I`），或者在对话框发 `/interrupt 别用方案B，改走A`，或者跑一条命令，写下「别改测试文件，只改源码」。正在跑的任务在下一个回合边界收到这句话，当作你的最新最高优先级指示：停下原方向、一句话复述、重新规划、继续。
 
 **无常驻进程，即发即用。** 热键是开始菜单快捷方式自带的快捷键属性（Explorer 负责注册），按下才起一个一次性输入框：回车把话写进收件箱，进程立刻退出；Esc 直接退出。没有后台守护、不开机自启、不在 WorkBuddy 里留下结束不了的后台任务。每次触发的都是独立的一次性进程。
 
@@ -32,13 +32,14 @@ adapters/workbuddy/                      WorkBuddy 适配器（Windows / macOS /
 ## 原理（一图流）
 
 ```
-  你 ──(热键弹窗 / interject popup / interject add)──►  inbox.jsonl   ~/.workbuddy/interrupt/
+  你 ──(热键弹窗 / interject popup / interject add / 对话框 /interrupt 内容)──►  inbox.jsonl   ~/.workbuddy/interrupt/
                                           │
        WorkBuddy 在每个边界触发 hooks ◄────┘
          PreToolUse        有未投递插话 → deny，理由=插话原文+指令（该工具调用被拦，模型必须重规划）
          PostToolUse       有未投递插话 → additionalContext（拼进工具结果）
          Stop              有未投递插话 → {"decision":"block"}（不许收尾，继续干）
-         UserPromptSubmit  你在对话框亲自发消息 → 残留插话全部作废
+         UserPromptSubmit  prompt 是 /interrupt … → 写收件箱，block 整条 prompt（不进模型）
+                           其他 prompt（你在对话框亲自发消息）→ 残留插话全部作废
                                           │
       模型读到 <user-interjection> ──► 按 skills/interrupt/SKILL.md：立刻停 → 一句话复述 → 重规划 → 继续
 ```
@@ -64,6 +65,7 @@ python adapters/workbuddy/install.py --hotkey ctrl+alt+j   # 可选：换热键�
 2. 新开一个任务，让它至少调用一次工具（例如「用 Bash 跑 `echo hi`」）。
 3. 看 `~/.workbuddy/interrupt/events.log`：出现 `{"event": "hook.fired", "hook_event": "PreToolUse", ..., "outcome": "none"}` 说明 hook 已经在工作。
 4. 任务运行时按 `Ctrl+Alt+I`（或跑 `interject popup`），输入一句明显改方向的话，回车。窗口随即关闭，`interject list` 能看到这条 `PENDING`。下一条 `hook.fired` 的 `outcome` 是 `deny`（工具调用前）或 `block`（收尾时），模型回复里应该先用一句话复述你的新指示。
+5. 不想切窗口：直接在对话框发送 `/interrupt 别用方案B，改走A`。对话里会出现一条被拦下的提示（`已写入插话（id=…，待消费 N 条）`）而不是模型回复；`interject list` 里它是 `PENDING`、`source=slash`，`events.log` 记 `outcome=slash_add`。`/interrupt` 单独发返回待消费条数与用法，`/interrupt list` / `/interrupt clear` 看队列 / 清空。
 
 装了什么：
 
@@ -79,7 +81,14 @@ python adapters/workbuddy/install.py --hotkey ctrl+alt+j   # 可选：换热键�
 
 数据目录默认 `~/.workbuddy/interrupt`，可用环境变量 `INTERJECT_HOME` 覆盖；installer、hook、CLI、弹窗共用同一套解析。
 
-## 热键与 CLI
+## 热键、/interrupt 命令与 CLI
+
+**对话框命令 `/interrupt`（WorkBuddy，免切窗口）**
+
+- `/interrupt 别用方案B，改走A`：这行字**不会**作为新一轮对话发给模型。`UserPromptSubmit` hook 拦下整条 prompt（输出 `{"decision":"block","reason":"已写入插话（id=…，待消费 N 条）…"}`），把内容写进 `inbox.jsonl`（`source="slash"`），正在跑的回合在下一个边界照常收到 `<user-interjection>`。
+- `/interrupt`（不带内容）：返回待消费条数 + 用法，同样不进模型。`/interrupt list` 看待消费列表，`/interrupt clear` 清空待消费。
+- 内容两端成对的引号会去掉（`"…"`、`'…'`、`“…”`），引号里的 `"list"` / `"clear"` 当正文；支持多行。不是 `/interrupt` 开头的消息（含 `/interruptx`、句中出现 `/interrupt`）维持原行为：作废残留插话、正常对话。
+- `/interrupt` 也正好是已安装技能名，WorkBuddy 会先按技能展开 prompt 再触发 hook；hook 两种形态都认（`<command-name>/interrupt</command-name>` + `<command-args>`，或原始 `/interrupt …` 文本），展开后的技能正文随整条 prompt 一起被拦下，不会进模型。协议出处与实测见 [`adapters/workbuddy/README.md`](adapters/workbuddy/README.md)。
 
 **热键弹窗（仅 Windows，需要带 tkinter 的 Python）**
 
@@ -113,6 +122,7 @@ macOS / Linux 用 `~/.workbuddy/interrupt/app/bin/interject`，或任何平台�
 
 - **不能打断正在流式生成的 thinking / 文本**；插话只在回合边界生效：下一个工具调用前、一次工具返回后、回合结束前。机理见 [`docs/DESIGN.md`](docs/DESIGN.md) 第 7 节。
 - 整个回合都不调用工具且已经结束时，插话留在收件箱，等该会话下一次边界；你在对话框里直接发新消息会让残留插话作废。
+- `/interrupt` 走同一条队列与边界，不能打断正在流式生成的 thinking / 文本；空闲时发 `/interrupt` 写下的插话没有回合可注入，下一条普通消息会把它作废。桌面端「回合运行中输入框能不能发送」取决于 WorkBuddy UI（有的版本会把运行中发的消息排队到回合结束才提交），这一步没有自动化端到端验证；若被排队，就改用热键或 `interject add`。
 - 你手动点「停止」时，引擎会丢弃 `Stop` hook 的 block，插话留在队列，等下次工具调用再注入。
 - **子代理不消费也不接收插话**（子代理事件带父会话 id，让它消费会吞掉消息）；纠正发生在主会话的下一步。
 - 作废是全局的：任意会话里你在对话框发新消息，都会作废当前所有待消费插话。
@@ -168,7 +178,7 @@ python adapters/workbuddy/uninstall.py --purge  # 连收件箱、游标、日志
 
 ## English (short)
 
-**interject** lets you cut into a running AI agent turn with a one-line correction. You write the correction through a one-shot hotkey popup (Windows, `Ctrl+Alt+I`, started by a Start Menu shortcut's Hotkey property) or a tiny CLI; a host hook delivers it at the next turn boundary as a `<user-interjection>` message, and the bundled skill tells the model to stop, restate the new direction, replan and continue. No resident process: the popup starts on demand, writes the inbox on Enter and exits at once; there is no autostart and nothing lingers in the background.
+**interject** lets you cut into a running AI agent turn with a one-line correction. You write the correction through a one-shot hotkey popup (Windows, `Ctrl+Alt+I`, started by a Start Menu shortcut's Hotkey property), the dialog command `/interrupt <text>` (the `UserPromptSubmit` hook blocks the prompt, writes it to the inbox and never sends it to the model), or a tiny CLI; a host hook delivers it at the next turn boundary as a `<user-interjection>` message, and the bundled skill tells the model to stop, restate the new direction, replan and continue. No resident process: the popup starts on demand, writes the inbox on Enter and exits at once; there is no autostart and nothing lingers in the background.
 
 Honest scope:
 

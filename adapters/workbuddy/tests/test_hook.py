@@ -220,6 +220,129 @@ class TestUserPromptSubmit(HookTestBase):
         self.assertEqual(fired[-1]["outcome"], "none")
 
 
+class TestSlashInterrupt(HookTestBase):
+    """`/interrupt` typed in the WorkBuddy input box: UserPromptSubmit blocks the
+    prompt and writes the text into the inbox instead of talking to the model."""
+
+    def inbox(self) -> list[dict]:
+        p = self.home / "inbox.jsonl"
+        return [json.loads(x) for x in p.read_text(encoding="utf-8").splitlines() if x.strip()]
+
+    def test_raw_prompt_writes_inbox_and_blocks(self):
+        earlier = self.add("之前写的插话")
+        out = self.hook("UserPromptSubmit", prompt="/interrupt 别用方案B，改走A")
+        self.assertEqual(out["decision"], "block")
+        self.assertIn("已写入插话", out["reason"])
+        self.assertIn("没有作为对话发给模型", out["reason"])
+        rows = self.inbox()
+        self.assertEqual(len(rows), 2)
+        entry = rows[-1]
+        self.assertEqual(entry["text"], "别用方案B，改走A")
+        self.assertEqual(entry["source"], "slash")
+        self.assertIn(entry["id"], out["reason"])
+        # 写插话不是用户在发新消息：既有待消费插话不作废
+        self.assertEqual(self.state()["voided"], [])
+        fired = [e for e in self.events() if e.get("event") == "hook.fired"]
+        self.assertEqual(fired[-1]["outcome"], "slash_add")
+        # 下一条边界取走两条，新那条带 source="slash"
+        nxt = self.hook("PreToolUse", tool_name="Bash")
+        reason = nxt["hookSpecificOutput"]["permissionDecisionReason"]
+        self.assertIn("之前写的插话", reason)
+        self.assertIn('source="slash"', reason)
+        self.assertIn("别用方案B，改走A", reason)
+        self.assertIn(earlier["id"], self.state()["sessions"]["sess-A"]["consumed"])
+        self.assertIn(entry["id"], self.state()["sessions"]["sess-A"]["consumed"])
+
+    def test_expanded_skill_prompt(self):
+        # WorkBuddy 把 `/interrupt …` 当同名技能展开后再触发 UserPromptSubmit
+        prompt = (
+            "插话协议（interrupt）……\n"
+            "<command-message>interrupt</command-message> <command-name>/interrupt</command-name>"
+            " <command-args>改走方案A</command-args>"
+        )
+        out = self.hook("UserPromptSubmit", prompt=prompt)
+        self.assertEqual(out["decision"], "block")
+        rows = self.inbox()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["text"], "改走方案A")
+        self.assertEqual(rows[0]["source"], "slash")
+        self.assertEqual(self.state()["voided"], [])
+        fired = [e for e in self.events() if e.get("event") == "hook.fired"]
+        self.assertEqual(fired[-1]["form"], "skill")
+
+    def test_expanded_without_args_is_status(self):
+        prompt = (
+            "<command-message>interrupt</command-message> <command-name>/interrupt</command-name>"
+        )
+        out = self.hook("UserPromptSubmit", prompt=prompt)
+        self.assertEqual(out["decision"], "block")
+        self.assertIn("待消费 0 条", out["reason"])
+        self.assertIn("用法", out["reason"])
+        self.assertEqual(self.inbox(), [])
+
+    def test_quotes_are_unwrapped_but_inner_quotes_kept(self):
+        out = self.hook("UserPromptSubmit", prompt='/interrupt "别改测试文件，\'单引号\'也保留"')
+        self.assertEqual(out["decision"], "block")
+        self.assertEqual(self.inbox()[-1]["text"], "别改测试文件，'单引号'也保留")
+        self.hook("UserPromptSubmit", prompt="/interrupt “中文引号包住的一句”")
+        self.assertEqual(self.inbox()[-1]["text"], "中文引号包住的一句")
+
+    def test_quoted_subcommand_is_text(self):
+        out = self.hook("UserPromptSubmit", prompt='/interrupt "clear"')
+        self.assertEqual(out["decision"], "block")
+        self.assertIn("已写入插话", out["reason"])
+        self.assertEqual(self.inbox()[-1]["text"], "clear")
+        self.assertEqual(self.state()["voided"], [])
+
+    def test_multiline(self):
+        self.hook("UserPromptSubmit", prompt="/interrupt 第一行\n第二行")
+        self.assertEqual(self.inbox()[-1]["text"], "第一行\n第二行")
+        self.hook("UserPromptSubmit", prompt=(
+            "<command-name>/interrupt</command-name> <command-args>甲\n乙</command-args>"))
+        self.assertEqual(self.inbox()[-1]["text"], "甲\n乙")
+
+    def test_empty_args_returns_status_and_usage(self):
+        self.add("已有的插话")
+        out = self.hook("UserPromptSubmit", prompt="/interrupt")
+        self.assertEqual(out["decision"], "block")
+        self.assertIn("待消费 1 条", out["reason"])
+        self.assertIn("用法", out["reason"])
+        self.assertIn("/interrupt list", out["reason"])
+        self.assertEqual(len(self.inbox()), 1)
+        self.assertEqual(self.state()["voided"], [])
+        out2 = self.hook("UserPromptSubmit", prompt="   /interrupt   \n")
+        self.assertEqual(out2["decision"], "block")
+        self.assertIn("待消费 1 条", out2["reason"])
+        fired = [e for e in self.events() if e.get("event") == "hook.fired"]
+        self.assertEqual([e["outcome"] for e in fired], ["slash_status", "slash_status"])
+
+    def test_list_and_clear(self):
+        e = self.add("列给我看")
+        out = self.hook("UserPromptSubmit", prompt="/interrupt list")
+        self.assertEqual(out["decision"], "block")
+        self.assertIn(e["id"], out["reason"])
+        self.assertIn("列给我看", out["reason"])
+        out = self.hook("UserPromptSubmit", prompt="/interrupt CLEAR")
+        self.assertEqual(out["decision"], "block")
+        self.assertIn("已清空 1 条", out["reason"])
+        self.assertEqual(self.state()["voided"], [e["id"]])
+        out = self.hook("UserPromptSubmit", prompt="/interrupt list")
+        self.assertIn("没有待消费插话", out["reason"])
+
+    def test_user_query_wrapper(self):
+        out = self.hook("UserPromptSubmit", prompt="<channel>x</channel><user_query>/interrupt 包在标签里</user_query>")
+        self.assertEqual(out["decision"], "block")
+        self.assertEqual(self.inbox()[-1]["text"], "包在标签里")
+
+    def test_plain_prompts_still_void_and_never_block(self):
+        for prompt in ("/interruptx 不是命令", "/interrupt-other hi", "先别动，我跟你说 /interrupt 怎么用", "正常一句话", ""):
+            e = self.add("残留插话")
+            out = self.hook("UserPromptSubmit", prompt=prompt)
+            self.assertIsNone(out, f"prompt={prompt!r}")
+            self.assertIn(e["id"], self.state()["voided"], f"prompt={prompt!r}")
+        self.assertEqual(len(self.inbox()), 5)
+
+
 class TestBadInput(HookTestBase):
     def test_malformed_inputs_never_fail(self):
         cases = [b"", b"   \n", b"not json", b"[]", b"null", b'{"hook_event_name": 123}', b"\xff\xfe\x00bad"]
