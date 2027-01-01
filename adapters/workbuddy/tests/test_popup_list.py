@@ -306,7 +306,7 @@ class TestGuiRendering(TempHome):
         finally:
             root.destroy()
 
-    def test_tk_click_row_recycles_all_statuses_and_enter_submits_new_id(self):
+    def test_tk_click_row_recycles_by_status_and_enter_submits_new_id(self):
         import tkinter as tk
         long_text = "请只改 " + "核心模块 " * 20 + "，不要动测试文件"
         void_text = "已作废长文本 " + "乙" * 40
@@ -322,17 +322,38 @@ class TestGuiRendering(TempHome):
             self.assertIn("overstrike", str(ui.panel.rows[0]["label"].cget("font")))
             self.assertEqual(ui.panel.rows[0]["label"].cget("fg"), popup.MUTED)
 
-            for mid, expected, left in (("id0", long_text, 2),
-                                        ("id1", void_text, 1),
-                                        ("id2", "待消费内容", 0)):
-                ui.panel.rows[0]["label"].event_generate("<Button-1>", when="now")
+            cursor_before = self.state()
+            # consumed and voided rows only refill: rows and cursor stay untouched
+            for mid, expected, status in (("id0", long_text, "consumed"),
+                                          ("id1", void_text, "voided")):
+                for row in ui.panel.rows:
+                    if row["view"]["id"] == mid:
+                        row["label"].event_generate("<Button-1>", when="now")
+                        break
                 ui.root.update()
                 self.assertEqual(ui.entry.get(), expected)
                 self.assertTrue(ui.entry.selection_present())
                 self.assertEqual(ui.entry.selection_get(), expected)
-                self.assertEqual(len(ui.panel.rows), left)
-                self.assertIn(mid, self.state()["deleted"])
-                self.assertIn(mid, self.state()["voided"])
+                self.assertEqual([r["view"]["id"] for r in ui.panel.rows], ["id0", "id1", "id2"])
+                self.assertEqual(self.state(), cursor_before)
+                rec = [e for e in self.widget_log() if e["event"] == "popup.recycle"][-1]
+                self.assertEqual((rec["id"], rec["status"], rec["removed"], rec["chars"]),
+                                 (mid, status, False, len(expected)))
+            self.assertEqual([e for e in self.widget_log() if e["event"] == "popup.delete"], [])
+
+            # pending row refills and removes the source entry
+            ui.panel.rows[2]["label"].event_generate("<Button-1>", when="now")
+            ui.root.update()
+            self.assertEqual(ui.entry.get(), "待消费内容")
+            self.assertEqual([r["view"]["id"] for r in ui.panel.rows], ["id0", "id1"])
+            st = self.state()
+            self.assertEqual(st["deleted"], ["id2"])
+            self.assertEqual(st["voided"], ["id1", "id2"])
+            self.assertEqual(st["sessions"], cursor_before["sessions"])
+            rec = [e for e in self.widget_log() if e["event"] == "popup.recycle"][-1]
+            self.assertEqual((rec["id"], rec["status"], rec["removed"], rec["chars"]),
+                             ("id2", "pending", True, 5))
+            self.assertEqual(len([e for e in self.widget_log() if e["event"] == "popup.delete"]), 1)
 
             ui.on_return()
             ui.root.update()
@@ -343,42 +364,78 @@ class TestGuiRendering(TempHome):
             self.assertEqual(new["source"], "hotkey")
             self.assertEqual(new["sid"], "sid-a")
             self.assertNotIn(new["id"], ("id0", "id1", "id2"))
-            for mid in ("id0", "id1", "id2"):
-                self.assertIn(mid, self.state()["deleted"])
-                self.assertIn(mid, self.state()["voided"])
+            # consumed and voided entries keep their status and struck rows
+            self.assertEqual([r["view"]["id"] for r in ui.panel.rows], ["id0", "id1", new["id"]])
+            self.assertEqual([r["view"]["status"] for r in ui.panel.rows],
+                             ["consumed", "voided", "pending"])
+            self.assertEqual(self.state()["deleted"], ["id2"])
+            self.assertEqual(self.state()["voided"], ["id1", "id2"])
             self.assertEqual([m["id"] for m in core.pending_all()], [new["id"]])
-            logs = self.widget_log()
-            recycles = [e for e in logs if e["event"] == "popup.recycle"]
-            self.assertEqual([(e["id"], e["chars"]) for e in recycles],
-                             [("id0", len(long_text)), ("id1", len(void_text)), ("id2", 5)])
-            self.assertEqual(len([e for e in logs if e["event"] == "popup.delete"]), 3)
-            self.assertEqual(len([e for e in logs if e["event"] == "popup.submit"]), 1)
+            self.assertEqual(len([e for e in self.widget_log() if e["event"] == "popup.submit"]), 1)
         finally:
             ui.root.destroy()
 
-    def test_tk_click_delete_button_does_not_recycle(self):
+    def test_tk_click_delete_button_always_removes_without_refill(self):
         import tkinter as tk
-        self.seed(2, consumed=["id0"])
+        self.seed(3, consumed=["id0"], voided=["id1"])
         ui = popup.PopupUI(tk, resident=True)
         try:
             ui.root.update()
             ui.entry.insert(0, "保留这段文字")
-            ui.panel.rows[0]["delete"].invoke()
-            ui.root.update()
-            self.assertEqual(ui.entry.get(), "保留这段文字")
-            self.assertEqual(self.state()["deleted"], ["id0"])
-            self.assertEqual(self.state()["voided"], ["id0"])
-            self.assertEqual([r["view"]["id"] for r in ui.panel.rows], ["id1"])
+            for mid, expected_deleted, expected_voided, left in (
+                    ("id0", ["id0"], ["id1", "id0"], ["id1", "id2"]),
+                    ("id1", ["id0", "id1"], ["id1", "id0"], ["id2"]),
+                    ("id2", ["id0", "id1", "id2"], ["id1", "id0", "id2"], [])):
+                ui.panel.rows[0]["delete"].invoke()
+                ui.root.update()
+                self.assertEqual(ui.entry.get(), "保留这段文字")
+                st = self.state()
+                self.assertEqual(st["deleted"], expected_deleted)
+                self.assertEqual(st["voided"], expected_voided)
+                self.assertEqual([r["view"]["id"] for r in ui.panel.rows], left)
             logs = self.widget_log()
-            self.assertIn("popup.delete.click", [e["event"] for e in logs])
+            self.assertEqual(len([e for e in logs if e["event"] == "popup.delete.click"]), 3)
             self.assertNotIn("popup.recycle", [e["event"] for e in logs])
         finally:
             ui.root.destroy()
 
-    def test_real_popup_process_recycles_text_and_submits_new_entry(self):
+    def test_real_popup_process_pending_recycle_removes_and_submits_new_entry(self):
+        self.seed(3, consumed=["id0"], voided=["id1"],
+                  texts=["作废正文", "已消费正文", "待消费正文"])
+        env = dict(self.env, INTERJECT_POPUP_TEST_RECYCLE="id2",
+                   INTERJECT_POPUP_TEST_ENTER="__recycled__")
+        p = subprocess.Popen([TK_PY, str(POPUP)], env=env, stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             creationflags=0x08000000)
+        try:
+            rc = p.wait(timeout=40)
+        finally:
+            if p.poll() is None:
+                p.kill()
+        self.assertEqual(rc, 0)
+        logs = self.widget_log()
+        probe = [e for e in logs if e["event"] == "popup.recycle.probe"][0]
+        self.assertEqual(probe["entry"], "待消费正文")
+        self.assertEqual(probe["rows"], 2)
+        rec = [e for e in logs if e["event"] == "popup.recycle"][0]
+        self.assertEqual((rec["id"], rec["status"], rec["removed"]), ("id2", "pending", True))
+        self.assertIn("popup.delete", [e["event"] for e in logs])
+        self.assertEqual(self.state()["deleted"], ["id2"])
+        self.assertEqual(self.state()["voided"], ["id1", "id2"])
+        rows = self.inbox()
+        self.assertEqual(len(rows), 4)
+        self.assertEqual(rows[-1]["text"], "待消费正文")
+        self.assertNotEqual(rows[-1]["id"], "id2")
+        self.assertEqual(rows[-1]["sid"], "sid-a")
+        self.assertEqual(core.read_pid(core.WIDGET_PID), 0)
+
+    def test_real_popup_process_consumed_recycle_only_refills(self):
         long_text = "请只改 " + "核心模块 " * 20 + "，不要动测试文件"
         self.seed(3, consumed=["id0"], voided=["id1"],
                   texts=[long_text, "作废正文", "待消费正文"])
+        self.seed(3, consumed=["id0"], voided=["id1"],
+                  texts=[long_text, "作废正文", "待消费正文"])
+        cursor_before = self.state()
         env = dict(self.env, INTERJECT_POPUP_TEST_RECYCLE="id0",
                    INTERJECT_POPUP_TEST_ENTER="__recycled__")
         p = subprocess.Popen([TK_PY, str(POPUP)], env=env, stdin=subprocess.DEVNULL,
@@ -394,19 +451,17 @@ class TestGuiRendering(TempHome):
         probe = [e for e in logs if e["event"] == "popup.recycle.probe"][0]
         self.assertEqual(probe["entry"], long_text)
         self.assertEqual(probe["chars"], len(long_text))
-        self.assertEqual(probe["rows"], 2)
+        self.assertEqual(probe["rows"], 3)
         rec = [e for e in logs if e["event"] == "popup.recycle"][0]
-        self.assertEqual(rec["id"], "id0")
-        self.assertEqual(rec["chars"], len(long_text))
-        self.assertIn("popup.delete", [e["event"] for e in logs])
-        self.assertEqual(self.state()["deleted"], ["id0"])
-        self.assertEqual(self.state()["voided"], ["id1", "id0"])
+        self.assertEqual((rec["id"], rec["status"], rec["removed"], rec["chars"]),
+                         ("id0", "consumed", False, len(long_text)))
+        self.assertNotIn("popup.delete", [e["event"] for e in logs])
+        self.assertEqual(self.state(), cursor_before)
         rows = self.inbox()
         self.assertEqual(len(rows), 4)
         self.assertEqual(rows[-1]["text"], long_text)
-        self.assertEqual(rows[-1]["source"], "hotkey")
-        self.assertEqual(rows[-1]["sid"], "sid-a")
         self.assertNotEqual(rows[-1]["id"], "id0")
+        self.assertEqual(rows[-1]["sid"], "sid-a")
         self.assertEqual(core.read_pid(core.WIDGET_PID), 0)
 
     def test_real_popup_process_renders_deletes_and_submits(self):

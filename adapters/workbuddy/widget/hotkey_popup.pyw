@@ -10,10 +10,10 @@ Panel behavior:
      input box below,
   2. each row shows `[source|status] time summary` for the current session;
      consumed and voided rows are struck through and greyed out; clicking the
-     row text puts that entry's full original text into the input box and
-     removes the entry (cursor.deleted + voided), while `×` removes the entry
-     without touching the input box; both work on every status and refresh the
-     list without closing,
+     row text refills that entry's full original text into the input box and
+     removes the entry only when status is pending (cursor.deleted + voided),
+     while `×` removes the entry in every status without touching the input
+     box; the list refreshes when a row is removed and the popup stays open,
   3. Enter -> append text to inbox.jsonl (source="hotkey"), Esc -> cancel.
 
 No third-party dependencies (tkinter + ctypes only). Needs Windows and a Python
@@ -315,8 +315,8 @@ class ListPanel:
                                   cursor="hand2" if self.on_recycle else "")
             label.pack(side="left", fill="both", expand=True)
             if self.on_recycle is not None:
-                mid, text = view["id"], view["text"]
-                label.bind("<Button-1>", lambda _e, m=mid, t=text: self.on_recycle(m, t))
+                mid, text, status = view["id"], view["text"], view["status"]
+                label.bind("<Button-1>", lambda _e, m=mid, t=text, s=status: self.on_recycle(m, t, s))
                 label.bind("<Enter>", lambda e, w=label: self._hover_in(w, e))
                 label.bind("<Leave>", lambda _e, w=label: self._hover_out(w))
             btn = self.tk.Button(row, text="×", width=2, bg=BG,
@@ -377,14 +377,14 @@ class PopupUI:
                 widget_log({"event": "popup.delete.failed", "id": mid, "error": repr(e)})
             self.refresh_list()
 
-        def on_recycle(mid: str, text: str):
-            """Move the full original text into the input box and remove the source entry."""
-            try:
-                deleted = delete_entry(mid)
-                widget_log({"event": "popup.recycle", "id": mid,
-                            "chars": len(text), "added": deleted})
-            except Exception as e:  # noqa: BLE001
-                widget_log({"event": "popup.recycle.failed", "id": mid, "error": repr(e)})
+        def on_recycle(mid: str, text: str, status: str):
+            """Refill the full original text; remove only unconsumed (pending) entries."""
+            removed = False
+            if status == "pending":
+                try:
+                    removed = delete_entry(mid)
+                except Exception as e:  # noqa: BLE001
+                    widget_log({"event": "popup.recycle.failed", "id": mid, "error": repr(e)})
             try:
                 self.entry.delete(0, "end")
                 self.entry.insert(0, text)
@@ -392,7 +392,10 @@ class PopupUI:
                 self.entry.selection_range(0, "end")
             except Exception as e:  # noqa: BLE001
                 widget_log({"event": "popup.recycle.fill_failed", "id": mid, "error": repr(e)})
-            self.refresh_list()
+            widget_log({"event": "popup.recycle", "id": mid, "status": status,
+                        "chars": len(text), "removed": removed})
+            if removed:
+                self.refresh_list()
 
         try:
             self.panel = ListPanel(tk, self.frame, on_delete, on_recycle)

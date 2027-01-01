@@ -49,7 +49,7 @@ adapters/workbuddy/                      WorkBuddy 适配器（Windows / macOS /
 
 - **队列投递，不是流式中断。** 收件箱是本地 append-only JSONL，与宿主进程无关；hook 每次是一个新进程，读收件箱和游标，投递后前移游标。
 - 插话按会话隔离：新对话不显示旧对话历史，也不会重新注入旧会话消费过的插话；每条插话对每个会话至多投递一次。
-- **普通对话消息绝不作废插话。** 发普通消息时 `UserPromptSubmit` 记 `outcome=kept`，pending 原样留下，在当前/下一个回合的 `PreToolUse` / `PostToolUse` / `Stop` 边界照常注入。只有弹窗点正文回填、点 `×` 删除、或显式 `interject clear` / `/interrupt clear` 才清除待消费插话。
+- **普通对话消息绝不作废插话。** 发普通消息时 `UserPromptSubmit` 记 `outcome=kept`，pending 原样留下，在当前/下一个回合的 `PreToolUse` / `PostToolUse` / `Stop` 边界照常注入。只有弹窗点「待消费」行正文回填、点 `×` 删除、或显式 `interject clear` / `/interrupt clear` 才清除待消费插话。
 - hook 永不阻断：任何异常都只记日志、退出码 0；命令末尾固定 `exit 0`。
 - 协议、状态机、并发与失败模式详见 [`docs/DESIGN.md`](docs/DESIGN.md)。
 
@@ -99,7 +99,7 @@ python adapters/workbuddy/install.py --hotkey ctrl+alt+j   # 可选：换热键�
 - **随 WorkBuddy 启动即待命。** `SessionStart` hook 调用极简启动器 `bin/start_hotkey_daemon.py`：检查 `daemon.pid` 与命名互斥量，已在跑就直接返回 0（实测 <0.2s），否则以 `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW` 拉起 `widget/hotkey_daemon.pyw`，最多等 1s 确认 `hotkey.daemon.ready`。不通过后台任务工具启动，不在 WorkBuddy 侧边栏出现，也没有系统开机自启项。
 - **仅 WorkBuddy 前台生效。** 守护线程 `RegisterHotKey(None, 1, MOD_CONTROL|MOD_ALT, VK_I)` + `GetMessageW`；收到热键时用 `GetForegroundWindow` → `GetWindowThreadProcessId` → 进程名 `WorkBuddy-app`（大小写不敏感）或窗口标题含 `WorkBuddy` 判定，前台不是 WorkBuddy 就记 `hotkey.ignored` 并忽略，不弹窗、不抢别的软件。
 - **近乎即时。** 启动时一次性创建隐藏 Tk root 与可复用的 `PopupUI`，热键线程经 `root.after(0, ...)` 切回 Tk 主线程直接 `show()`，自动聚焦输入框。`widget.log` 记 `hotkey.pressed` 与 `popup.shown`（均带 `ts_epoch`）供测延迟。
-- 面板上方是当前会话最近 7 条插话列表（`[来源|待消费/已消费/已作废] 时间 摘要`），新对话不显示旧对话历史，已消费与历史已作废条目加删除线并灰显；三种状态（待消费 / 已消费 / 已作废）的行都支持两个操作：点正文把该条的**完整原文**回填到下方输入框（聚焦并全选，方便改写或直接回车），同时把原条目写进 `cursor.json` 的 `deleted` 与 `voided` 并立即从列表移除（移动语义，不是复制）；点右侧 `×` 只删除该条目，不动输入框。回填后按 `Enter` 是用新 id 写入一条新插话（当前会话、待消费），原条目不会复活。下方输入框显示当前会话「待消费 N 条」。`Enter` 把文本连同当前会话 id 写进 `inbox.jsonl`（`source="hotkey"`）后**隐藏弹窗、刷新列表、进程继续待命**；空闲时会话 id 留空，由下一次 hook 认领；`Esc` 隐藏继续待命；空白回车不写、窗口留着。
+- 面板上方是当前会话最近 7 条插话列表（`[来源|待消费/已消费/已作废] 时间 摘要`），新对话不显示旧对话历史，已消费与历史已作废条目加删除线并灰显；三种状态（待消费 / 已消费 / 已作废）的行都支持点正文，把该条的**完整原文**回填到下方输入框（聚焦并全选，方便改写或直接回车）。待消费行点正文同时把原条目写进 `cursor.json` 的 `deleted` 与 `voided` 并立即从列表移除（移动语义，未消费即回填并移走）；已消费与已作废行点正文只回填，原条目保留在列表里继续划掉，`cursor.json` 一字不改。右侧 `×` 对任何状态都执行删除（写 `deleted` 与 `voided`、行消失），不动输入框。回填后按 `Enter` 是用新 id 写入一条新插话（当前会话、待消费），已消费/已作废的旧行仍留在列表划掉，待消费的旧行已移走。下方输入框显示当前会话「待消费 N 条」。`Enter` 把文本连同当前会话 id 写进 `inbox.jsonl`（`source="hotkey"`）后**隐藏弹窗、刷新列表、进程继续待命**；空闲时会话 id 留空，由下一次 hook 认领；`Esc` 隐藏继续待命；空白回车不写、窗口留着。
 - 单实例：守护持有 `Local\interject_daemon_<数据目录哈希>` 与 `Local\interject_popup_<哈希>` 两个命名互斥量，第二个守护直接退出；写 `daemon.pid` 与 `widget.pid`，退出时清理。stale pid 不阻塞重启。
 - 改热键：`python install.py --hotkey ctrl+alt+j`（写回 `config.json` 并重启守护），或编辑 `config.json` 的 `"hotkey"` 后重跑 `install.py`；也可用 `INTERJECT_HOTKEY` 环境变量临时覆盖。支持 `CTRL` / `ALT` / `SHIFT` + 字母 / 数字 / F1–F12，至少要有一个 CTRL 或 ALT。
 - 热键没反应：先 `interject daemon status` 看守护是否在跑、`widget.log` 尾部是否有 `hotkey.daemon.ready` / `hotkey.ignored` / `hotkey.daemon.register_failed`；`interject daemon start` 可手动拉起，`interject popup` / `interject add` 永远可用。旧 `Interject 插话.lnk` 由安装器删除，避免占用同一热键。
@@ -132,7 +132,7 @@ macOS / Linux 用 `~/.workbuddy/interrupt/app/bin/interject`，或任何平台�
 - `/interrupt` 走同一条队列与边界，不能打断正在流式生成的 thinking / 文本；空闲时发 `/interrupt` 写下的插话没有回合可注入，会留在收件箱等下一个边界（不会因普通消息被作废）。桌面端「回合运行中输入框能不能发送」取决于 WorkBuddy UI（有的版本会把运行中发的消息排队到回合结束才提交），这一步没有自动化端到端验证；若被排队，就改用热键或 `interject add`。
 - 你手动点「停止」时，引擎会丢弃 `Stop` hook 的 block，插话留在队列，等下次工具调用再注入。
 - **子代理不消费也不接收插话**（子代理事件带父会话 id，让它消费会吞掉消息）；纠正发生在主会话的下一步。
-- 弹窗点正文回填或点 `×` 与显式 `clear`（`/interrupt clear` / `interject clear`）会清除待消费插话；两种点击都全局删除并写 `deleted` 与 `voided`，历史 `inbox.jsonl` 保留。旧的 `voided` 条目若在列表里仍以删除线灰显，可点正文回填或点 `×` 移除。
+- 弹窗点「待消费」行正文回填、点 `×`（任何状态）与显式 `clear`（`/interrupt clear` / `interject clear`）会清除待消费插话；这些删除都全局写 `deleted` 与 `voided`，历史 `inbox.jsonl` 保留。已消费 / 已作废行点正文只回填不删除，旧的 `voided` 条目仍以删除线灰显留在列表里，可点 `×` 移除。
 - 点正文回填、点 `×` 只改本地收件箱与游标，已经注入模型的历史无法撤回；想纠正已经发给模型的插话，只能回填改写后再发一条新插话（新 id、当前会话、待消费）。
 - hook 每次调用是一个新 Python 进程。经 Git Bash 实测 8 次为 209–253 ms（中位 217 ms），空闲后首次最高约 0.5 s，这笔开销加到每个工具调用上。介意的话可以在 `settings.json` 里删掉 `hooks.PostToolUse`，或只在需要时安装。
 - 注入文本是提示，不是硬约束：模型偶尔会无视「立刻停」。重新插一条更明确的通常管用。
@@ -186,7 +186,7 @@ python adapters/workbuddy/uninstall.py --purge  # 连收件箱、游标、日志
 
 ## English (short)
 
-**interject** lets you cut into a running AI agent turn with a one-line correction. You write the correction through a pre-warmed low-latency hotkey popup (Windows, `Ctrl+Alt+I`, handled by a lightweight resident daemon started from WorkBuddy's `SessionStart` hook and active only while WorkBuddy is foreground), the dialog command `/interrupt <text>` (the `UserPromptSubmit` hook blocks the prompt, writes it to the inbox and never sends it to the model), or a tiny CLI; a host hook delivers it at the next turn boundary as a `<user-interjection>` message, and the bundled skill tells the model to stop, restate the new direction, replan and continue. Ordinary conversation prompts never discard pending interjections; clicking a popup row's text moves its full original text into the input box and removes the entry, clicking `×` removes it without refilling, and both work for pending, consumed and voided rows. Pressing Enter after a refill submits a new interjection with a new id; text already injected into the model cannot be recalled, so send a new interjection to correct it. No OS autostart and no background task shown in WorkBuddy's sidebar.
+**interject** lets you cut into a running AI agent turn with a one-line correction. You write the correction through a pre-warmed low-latency hotkey popup (Windows, `Ctrl+Alt+I`, handled by a lightweight resident daemon started from WorkBuddy's `SessionStart` hook and active only while WorkBuddy is foreground), the dialog command `/interrupt <text>` (the `UserPromptSubmit` hook blocks the prompt, writes it to the inbox and never sends it to the model), or a tiny CLI; a host hook delivers it at the next turn boundary as a `<user-interjection>` message, and the bundled skill tells the model to stop, restate the new direction, replan and continue. Ordinary conversation prompts never discard pending interjections; clicking a popup row's text refills its full original text into the input box, removing the source entry only for pending rows (consumed and voided rows stay struck through), while `×` always removes the entry without refilling. Pressing Enter after a refill submits a new interjection with a new id; text already injected into the model cannot be recalled, so send a new interjection to correct it. No OS autostart and no background task shown in WorkBuddy's sidebar.
 
 Honest scope:
 

@@ -216,18 +216,53 @@ class TestDaemonProcess(TempHome):
                 p.kill()
             p.wait(timeout=10)
 
-    def test_prewarmed_popup_recycles_and_submits_new_id(self):
-        long_text = "请只改 " + "核心模块 " * 20 + "，不要动测试文件"
-        entry = {"id": "old1", "ts": 1700000000.0, "text": long_text,
+    def _seed_daemon_recycle(self, consumed: list[str]) -> None:
+        entry = {"id": "old1", "ts": 1700000000.0, "text": "请只改 " + "核心模块 " * 20 + "，不要动测试文件",
                  "source": "hotkey", "sid": "sid-a"}
         (self.home / core.INBOX).write_text(json.dumps(entry, ensure_ascii=False) + "\n", encoding="utf-8")
         st = core.default_state()
-        st["sessions"] = {"sid-a": {"consumed": ["old1"], "updated": 1700000010.0}}
+        st["sessions"] = {"sid-a": {"consumed": consumed, "updated": 1700000010.0}}
         core.save_state(st)
         ev = {"ts": core.now_iso(), "ts_epoch": time.time(),
               "event": "hook.fired", "session_id": "sid-a"}
         (self.home / core.EVENTS).write_text(json.dumps(ev, ensure_ascii=False) + "\n", encoding="utf-8")
 
+    def test_prewarmed_popup_consumed_recycle_only_refills(self):
+        long_text = "请只改 " + "核心模块 " * 20 + "，不要动测试文件"
+        self._seed_daemon_recycle(["old1"])
+        cursor_before = core.load_state()
+        p = self.start_daemon({"INTERJECT_DAEMON_TEST_RECYCLE": "old1",
+                               "INTERJECT_DAEMON_TEST_ENTER_RECYCLED": "1"})
+        try:
+            self.wait_event("hotkey.daemon.ready")
+            recycled = self.wait_event("hotkey.daemon.test.recycled")[0]
+            self.assertEqual(recycled["entry"], long_text)
+            self.assertEqual(recycled["chars"], len(long_text))
+            self.assertEqual(recycled["rows"], 1)
+            self.assertIsNone(p.poll(), "回填回车后守护必须继续待命")
+            self.assertEqual(core.load_state(), cursor_before)
+            rows = self.inbox()
+            self.assertEqual(len(rows), 2)
+            self.assertEqual(rows[-1]["text"], long_text)
+            self.assertEqual(rows[-1]["source"], "hotkey")
+            self.assertNotEqual(rows[-1]["id"], "old1")
+            events = [e["event"] for e in self.widget_log()]
+            self.assertEqual(events.count("popup.ui.init"), 1)
+            self.assertEqual(events.count("popup.recycle"), 1)
+            self.assertEqual(events.count("popup.delete"), 0)
+            rec = [e for e in self.widget_log() if e["event"] == "popup.recycle"][0]
+            self.assertEqual((rec["id"], rec["status"], rec["removed"]), ("old1", "consumed", False))
+            self.assertEqual(events.count("popup.submit"), 1)
+            self.assertNotIn("popup.exit", events)
+        finally:
+            core.stop_daemon()
+            if p.poll() is None:
+                p.kill()
+            p.wait(timeout=10)
+
+    def test_prewarmed_popup_pending_recycle_removes_and_submits_new_id(self):
+        long_text = "请只改 " + "核心模块 " * 20 + "，不要动测试文件"
+        self._seed_daemon_recycle([])
         p = self.start_daemon({"INTERJECT_DAEMON_TEST_RECYCLE": "old1",
                                "INTERJECT_DAEMON_TEST_ENTER_RECYCLED": "1"})
         try:
@@ -247,6 +282,8 @@ class TestDaemonProcess(TempHome):
             events = [e["event"] for e in self.widget_log()]
             self.assertEqual(events.count("popup.ui.init"), 1)
             self.assertEqual(events.count("popup.recycle"), 1)
+            rec = [e for e in self.widget_log() if e["event"] == "popup.recycle"][0]
+            self.assertEqual((rec["id"], rec["status"], rec["removed"]), ("old1", "pending", True))
             self.assertEqual(events.count("popup.submit"), 1)
             self.assertNotIn("popup.exit", events)
         finally:

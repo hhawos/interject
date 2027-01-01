@@ -52,7 +52,7 @@
 ```
 
 - `voided`：全局作废的 id（显式 `interject clear` / `/interrupt clear`，或历史版本遗留的自动作废；普通对话消息不再写这里）。弹窗点 `×` 也会写这里。
-- `deleted`：用户在弹窗点正文回填或点 `×` 手动移走的 id；同时一定在 `voided` 里，列表直接过滤这些 id，使其立即消失。
+- `deleted`：用户在弹窗点「待消费」行正文回填或点 `×` 手动移走的 id；同时一定在 `voided` 里，列表直接过滤这些 id，使其立即消失。已消费 / 已作废行点正文只回填，不写 `deleted` 或 `voided`。
 - `sessions[sid].consumed`：该会话已投递的 id。
 - 三个 id 列表各保留最近 800 个 id，会话记录最多保留最近更新的 60 个，避免文件无限增长。读旧 cursor 时缺 `deleted` 视为空列表。
 
@@ -81,7 +81,7 @@ WorkBuddy 的 `SessionStart` hook 调用 `bin/start_hotkey_daemon.py`：检查 `
 1. 抢两个命名互斥量 `Local\interject_daemon_<数据目录 sha1 前 12 位>`（单实例）与 `Local\interject_popup_<同前缀>`（与一次性弹窗互斥）；拿不到则记日志并退出码 0。写 `daemon.pid` 与 `widget.pid`。
 2. 一次性创建隐藏 Tk root 与可复用的 `PopupUI`（定义在 `hotkey_popup.pyw`，一次性弹窗入口 `hotkey_popup.main()` 复用同一实现）：顶层置顶面板，上方是当前会话最近 7 条插话的可滚动列表（`[来源|状态] 时间 摘要`），下方是原输入框（自动聚焦、显示当前会话待消费条数）。记 `hotkey.daemon.ready`，进入 `root.mainloop()` 待命。
 3. 独立线程 `RegisterHotKey(None, 1, MOD_CONTROL|MOD_ALT, VK_I)` + `GetMessageW` 循环。收到热键时先做前台判定：`GetForegroundWindow()` → `GetWindowThreadProcessId` → `core.process_image()` 取进程名，等于 `WorkBuddy-app`（大小写不敏感）或窗口标题包含 `WorkBuddy` 才放行；否则记 `hotkey.ignored` 并忽略（不弹窗，也不吞别的软件的按键）。放行则记 `hotkey.pressed`（带 `ts_epoch`），经 `root.after(0, ...)` 切回 Tk 主线程调用 `ui.show()`，记 `popup.shown`（带 `ts_epoch`）。注册失败（热键被占用）或非 Windows / 缺 tkinter 时优雅退出并记日志，CLI 与 `interject popup` 仍可用。
-4. 列表只读 `inbox.jsonl` + `cursor.json`，按会话隔离，新对话不显示旧对话历史。当前会话只认 `events.log` 最近一条带 `session_id` 且距今不超过 120 秒的事件，否则留空未归属。列表保留 `owner_session ∈ {None, sid}` 且 `id ∉ deleted` 的条目；`id ∈ voided` 标「已作废」、`id ∈ sessions[sid].consumed` 标「已消费」，两者用 Tk `overstrike=True` 加删除线并灰显，其余标「待消费」正常高亮。三种状态的正文 Label 都可点击：取 `inbox.jsonl` 原始条目的完整 `text`（不是截断 `summary`）填入输入框、聚焦并全选，再调用 `delete_entry` 写 `deleted` 和 `voided`、记 `popup.recycle` 与 `popup.delete` 并刷新列表，该行立即消失且弹窗不关；每条右侧 `×` 只调用 `delete_entry`、记 `popup.delete` 与 `popup.delete.click`，不碰输入框。回填后按 `Enter` 以新 id 写入一条新插话，原 id 永不复活；`Enter` → `add_interjection(text, source="hotkey", sid=当前会话)` 写 `inbox.jsonl` → `ui.hide()` 隐藏弹窗、刷新列表、守护继续待命；`Esc` → 隐藏继续待命；空白回车不写、窗口留着；列表 UI 初始化失败时降级为只有输入框；
+4. 列表只读 `inbox.jsonl` + `cursor.json`，按会话隔离，新对话不显示旧对话历史。当前会话只认 `events.log` 最近一条带 `session_id` 且距今不超过 120 秒的事件，否则留空未归属。列表保留 `owner_session ∈ {None, sid}` 且 `id ∉ deleted` 的条目；`id ∈ voided` 标「已作废」、`id ∈ sessions[sid].consumed` 标「已消费」，两者用 Tk `overstrike=True` 加删除线并灰显，其余标「待消费」正常高亮。三种状态的正文 Label 都可点击：取 `inbox.jsonl` 原始条目的完整 `text`（不是截断 `summary`）填入输入框、聚焦并全选，记 `popup.recycle`（带 `status` 与 `removed`）；仅 `status == "pending"` 调用 `delete_entry` 写 `deleted` 和 `voided`、记 `popup.delete` 并刷新列表移除该行，`consumed` / `voided` 只回填，`cursor.json` 不变，划掉的行继续留着。每条右侧 `×` 在任何状态都调用 `delete_entry`、记 `popup.delete` 与 `popup.delete.click`，不碰输入框。回填后按 `Enter` 以新 id 写入一条新插话，原 id 永不复活；`Enter` → `add_interjection(text, source="hotkey", sid=当前会话)` 写 `inbox.jsonl` → `ui.hide()` 隐藏弹窗、刷新列表、守护继续待命；`Esc` → 隐藏继续待命；空白回车不写、窗口留着；列表 UI 初始化失败时降级为只有输入框；
 5. `finally`：删自己的 `daemon.pid` / `widget.pid`、关两个互斥量、记 `hotkey.daemon.exit`。崩溃时操作系统自动释放互斥量，stale pid 不阻塞下次启动。
 
 CLI 侧对应 `interject daemon start|stop|status`、`interject popup`（daemon 待命时提示「弹窗已预热」并返回 0，不重复弹窗；否则脱离 shell 起一次弹窗）与 `interject stop`（只结束一次性弹窗，不动守护）。`stop` 与单实例判定都只信仍存活的 python 进程，不把 stale pid 当运行中。
@@ -116,7 +116,7 @@ CLI 侧对应 `interject daemon start|stop|status`、`interject popup`（daemon 
 
 同名技能展开：已安装技能 `interrupt` 与命令同名，`handleSkillSlashCommand` 在 hook 之前把 `/interrupt 内容` 改写成「技能正文 + `<command-message>interrupt</command-message> <command-name>/interrupt</command-name> <command-args>内容</command-args>`」。所以 hook 同时认两种形态：prompt 里出现 `<command-name>/interrupt</command-name>` 就取 `<command-args>` 作内容（`form=skill`），否则看去掉 `<user_query>` 包装后的文本是否以 `/interrupt` 加空白开头（`form=raw`）。整条 prompt（含技能正文）被 `block`，不会进模型。
 
-语义取舍：`/interrupt` 写入与普通对话消息都**不**作废已有待消费插话（用户并没有要求丢弃排队内容；普通消息后的下一个边界仍会注入）；命令本身不投递、不消费游标；内容两端成对引号去掉（引号包住的 `list` / `clear` 当正文）。只有弹窗点 `×` 与显式 `clear` 才清除 pending。未采用 `UserPromptSubmit` 的 `additionalContext` 作为投递通道：保守起见只保留既有 `PreToolUse` / `PostToolUse` / `Stop` 边界，避免把插话混进新一轮对话的 prompt。
+语义取舍：`/interrupt` 写入与普通对话消息都**不**作废已有待消费插话（用户并没有要求丢弃排队内容；普通消息后的下一个边界仍会注入）；命令本身不投递、不消费游标；内容两端成对引号去掉（引号包住的 `list` / `clear` 当正文）。只有弹窗点「待消费」行正文回填、点 `×` 与显式 `clear` 才清除 pending。未采用 `UserPromptSubmit` 的 `additionalContext` 作为投递通道：保守起见只保留既有 `PreToolUse` / `PostToolUse` / `Stop` 边界，避免把插话混进新一轮对话的 prompt。
 
 ### 注入文本
 
@@ -168,14 +168,19 @@ CLI 侧对应 `interject daemon start|stop|status`、`interject popup`（daemon 
         ├── 用户跑 `interject clear` / `/interrupt clear`（void_pending）
         │       └─ 当前会话可认领的 pending 写入 voided        status = voided（显式清除）
         │
-        ├── 用户在弹窗点某条的正文（popup.on_recycle，三种状态均支持）
+        ├── 用户在弹窗点「待消费」行的正文（popup.on_recycle，pending）
         │       └─ 完整原文回填输入框并聚焦全选
         │          → 同 delete_entry：把该 id 追加进 deleted 与 voided，inbox.jsonl 历史不动
         │                                                  status = deleted（列表立即消失，全局作废）
         │          → 回填后按 Enter：add_interjection 写一条新 id 的新插话
         │                                                  status = pending（新 id，原 id 不复活）
         │
-        └── 用户在弹窗点某条的 `×`（popup.delete_entry）
+        ├── 用户在弹窗点「已消费 / 已作废」行的正文（popup.on_recycle，consumed / voided）
+        │       └─ 只把完整原文回填输入框并聚焦全选，cursor.json 不变
+        │                                                  status 不变（划掉的行留在列表里）
+        │          → 回填后按 Enter：add_interjection 写一条新 id 的新插话，旧行仍划掉
+        │
+        └── 用户在弹窗点某条的 `×`（popup.delete_entry，三种状态均支持）
                 └─ 把该 id 同时追加进 deleted 与 voided，inbox.jsonl 历史不动，不回填输入框
                                                   status = deleted（列表立即消失，全局作废，幂等）
 ```
@@ -184,7 +189,7 @@ CLI 侧对应 `interject daemon start|stop|status`、`interject popup`（daemon 
 
 - **消费即投递**：先写游标、再输出 JSON，宁可极端情况下丢一条（进程在两步之间被杀），也不重复注入。重复注入会让模型把同一句插话当成两条矛盾指令。
 - **插话按会话隔离**：新对话不显示旧对话历史，旧会话消费过的条目不会被新会话重新注入。普通对话消息与 `/interrupt` 写入都不清除 pending；排队的插话在当前或下一个回合边界照常投递。
-- **手动移走是全局的**：弹窗点正文回填或点 `×` 都同时写 `deleted` 和 `voided`，列表立即移除该行，任何会话都不再注入原 id；历史遗留的 `voided` 条目仍以删除线灰显展示，可点正文回填或点 `×` 移除，两者区分开。回填是移动语义：完整原文进输入框，原条目按删除处理；回填后回车生成新 id 的新插话，原 id 不会复活。已注入模型的历史无法撤回，只能发新插话纠正。
+- **未消费回填即移走，已消费回填只复制文本**：`pending` 行点正文回填时同时写 `deleted` 和 `voided`，列表立即移除该行，任何会话都不再注入原 id；`consumed` 与 `voided` 行点正文只把完整原文放进输入框，`cursor.json` 不变，原行以删除线灰显继续留在列表里，需要移除时点 `×`。弹窗的手动删除（`pending` 回填与任何状态的 `×`）都是全局的，历史 `inbox.jsonl` 保留。回填后回车生成新 id 的新插话，原 id 不会复活。已注入模型的历史无法撤回，只能发新插话纠正。
 - **游标按会话隔离**：A 会话消费过的条目不会进 B；未归属条目由第一次投递它的 hook 认领（见 §2）。
 
 ## 5. 边界与失败模式
@@ -231,7 +236,7 @@ CLI 侧对应 `interject daemon start|stop|status`、`interject popup`（daemon 
 - **每次 hook 是一个新 python 进程**：用 `-S` 跳过 site 加速，实测经 Git Bash 约 209–253 ms（中位 217 ms），空闲后首次最高约 0.5 s。这笔开销加到每个工具调用上；不需要时可在 `settings.json` 里删掉 `hooks.PostToolUse` 或卸载。
 - **热键守护仅 Windows，随 WorkBuddy 会话启动**：Tk 预热弹窗 + `RegisterHotKey` 监听线程 + 前台范围判定；非 Windows 或没有 tkinter 时安装器降级为纯 CLI，不报错；`interject daemon` / `interject popup` 在非 Windows 明确报错并返回非 0。单开靠命名互斥量，见 §2「输入通道」。
 - **说明文档是提示，不是强制**：模型偶尔会忽略注入文本（SKILL.md 说了「立刻停」也一样）。这是概率问题，缓解手段是反复插话或给更明确的指令。
-- **不再自动作废，弹窗手动移走全局生效**：点正文回填并移走原条目、点 `×` 仅删除，三种状态都适用；回填后回车是新插话，已注入模型的历史无法撤回，只能发新插话纠正。见 §4。
+- **不再自动作废，弹窗手动移走全局生效**：点「待消费」正文回填并移走原条目；已消费 / 已作废正文只回填不删除；点 `×` 在任意状态仅删除。回填后回车是新插话，已注入模型的历史无法撤回，只能发新插话纠正。见 §4。
 
 ## 9. 安全说明
 
