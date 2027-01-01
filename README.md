@@ -4,7 +4,7 @@
 
 按一个热键（默认 `Ctrl+Alt+I`），或者在对话框发 `/interrupt 别用方案B，改走A`，或者跑一条命令，写下「别改测试文件，只改源码」。正在跑的任务在下一个回合边界收到这句话，当作你的最新最高优先级指示：停下原方向、一句话复述、重新规划、继续。
 
-**无常驻进程，即发即用。** 热键是开始菜单快捷方式自带的快捷键属性（Explorer 负责注册），按下才起一个一次性输入框：回车把话写进收件箱，进程立刻退出；Esc 直接退出。没有后台守护、不开机自启、不在 WorkBuddy 里留下结束不了的后台任务。每次触发的都是独立的一次性进程。
+**随 WorkBuddy 启动即待命，热键近乎即时。** 一个轻量 `pythonw` 驻留守护由 WorkBuddy 的 `SessionStart` hook 拉起，启动时就预热好一个隐藏 Tk 窗口与弹窗 UI，独立线程 `RegisterHotKey(Ctrl+Alt+I)` 待命。只有 WorkBuddy 在前台时按热键才弹窗（其它软件前台时忽略，不抢键）；回车写入收件箱后隐藏弹窗、刷新列表并继续待命，Esc 隐藏继续待命。它不是后台任务工具启动的，不在 WorkBuddy 侧边栏显示，也没有系统开机自启项。
 
 > **先说清楚它能做什么、不能做什么**
 >
@@ -21,11 +21,13 @@ docs/DESIGN.md                           协议与生命周期：消息格式、
 skills/interrupt/SKILL.md                模型侧「插话协议」：识别 <user-interjection>，立刻停、复述、重规划、继续
 adapters/workbuddy/                      WorkBuddy 适配器（Windows / macOS / Linux）
   install.py  uninstall.py  core.py
-  hooks/interject_hook.py                hook 进程：按事件名分发 deny / additionalContext / block / void
-  bin/interject.py                       CLI：add / popup / stop / list / clear / status
-  widget/hotkey_popup.pyw                一次性弹窗（仅 Windows，tkinter + ctypes，无第三方依赖，无常驻）
+  hooks/interject_hook.py                hook 进程：按事件名分发 deny / additionalContext / block / keep
+  bin/interject.py                       CLI：add / popup / stop / daemon / list / clear / status
+  bin/start_hotkey_daemon.py             SessionStart 极简启动器（幂等，已在跑时 <0.2s 返回）
+  widget/hotkey_popup.pyw                可复用弹窗 UI（PopupUI）与一次性弹窗入口
+  widget/hotkey_daemon.pyw               驻留热键守护（Windows，仅 WorkBuddy 前台生效）
   templates/                             interject.cmd / start_widget.vbs 模板
-  tests/test_hook.py  tests/test_install.py  tests/test_popup.py
+  tests/test_hook.py  tests/test_install.py  tests/test_popup.py  tests/test_popup_list.py  tests/test_daemon.py
   README.md                              适配器细节、验证步骤、故障排查
 ```
 
@@ -39,14 +41,15 @@ adapters/workbuddy/                      WorkBuddy 适配器（Windows / macOS /
          PostToolUse       有未投递插话 → additionalContext（拼进工具结果）
          Stop              有未投递插话 → {"decision":"block"}（不许收尾，继续干）
          UserPromptSubmit  prompt 是 /interrupt … → 写收件箱，block 整条 prompt（不进模型）
-                           其他 prompt（你在对话框亲自发消息）→ 当前会话可认领的残留插话作废
+                           其他 prompt（你在对话框亲自发消息）→ 保留 pending，日志 outcome=kept
+  SessionStart         启动轻量热键守护（daemon 已在跑则直接返回）
                                           │
       模型读到 <user-interjection> ──► 按 skills/interrupt/SKILL.md：立刻停 → 一句话复述 → 重规划 → 继续
 ```
 
 - **队列投递，不是流式中断。** 收件箱是本地 append-only JSONL，与宿主进程无关；hook 每次是一个新进程，读收件箱和游标，投递后前移游标。
-- 插话按会话隔离：新对话不显示旧对话历史，也不会重新注入旧会话消费过的插话；每条插话对每个会话至多投递一次。`UserPromptSubmit` 或 `interject clear` 只作废当前会话可认领的待消费插话。
-- 弹窗里点 `×` 从列表移除该条并全局作废；自动作废（用户发了新消息）的条目以删除线灰显保留在列表里。
+- 插话按会话隔离：新对话不显示旧对话历史，也不会重新注入旧会话消费过的插话；每条插话对每个会话至多投递一次。
+- **普通对话消息绝不作废插话。** 发普通消息时 `UserPromptSubmit` 记 `outcome=kept`，pending 原样留下，在当前/下一个回合的 `PreToolUse` / `PostToolUse` / `Stop` 边界照常注入。只有弹窗点 `×` 删除、或显式 `interject clear` / `/interrupt clear` 才清除待消费插话。
 - hook 永不阻断：任何异常都只记日志、退出码 0；命令末尾固定 `exit 0`。
 - 协议、状态机、并发与失败模式详见 [`docs/DESIGN.md`](docs/DESIGN.md)。
 
@@ -56,29 +59,29 @@ adapters/workbuddy/                      WorkBuddy 适配器（Windows / macOS /
 
 ```bash
 git clone <你的仓库地址> interject && cd interject
-python adapters/workbuddy/install.py              # 写入 hooks + 技能 + 运行时 + （Windows）热键快捷方式
+python adapters/workbuddy/install.py              # 写入 hooks + 技能 + 运行时 + （Windows）热键守护，删除旧 .lnk
 python adapters/workbuddy/install.py --hotkey ctrl+alt+j   # 可选：换热键（默认 Ctrl+Alt+I）
 ```
 
 然后：
 
-1. 完全退出 WorkBuddy（托盘退出）再重新打开。
+1. 完全退出 WorkBuddy（托盘退出）再重新打开。新会话触发 `SessionStart`，热键守护随即待命（打开软件即待命）。
 2. 新开一个任务，让它至少调用一次工具（例如「用 Bash 跑 `echo hi`」）。
-3. 看 `~/.workbuddy/interrupt/events.log`：出现 `{"event": "hook.fired", "hook_event": "PreToolUse", ..., "outcome": "none"}` 说明 hook 已经在工作。
-4. 任务运行时按 `Ctrl+Alt+I`（或跑 `interject popup`），输入一句明显改方向的话，回车。窗口随即关闭，`interject list` 能看到这条 `PENDING`。下一条 `hook.fired` 的 `outcome` 是 `deny`（工具调用前）或 `block`（收尾时），模型回复里应该先用一句话复述你的新指示。
+3. 看 `~/.workbuddy/interrupt/events.log`：出现 `{"event": "hook.fired", "hook_event": "PreToolUse", ..., "outcome": "none"}` 说明 hook 已经在工作；`widget.log` 出现 `hotkey.daemon.ready` 说明热键守护已待命。
+4. 在 WorkBuddy 前台按 `Ctrl+Alt+I`（或跑 `interject popup`），输入一句明显改方向的话，回车。弹窗隐藏、`daemon` 继续待命，`interject list` 能看到这条 `PENDING`。下一条 `hook.fired` 的 `outcome` 是 `deny`（工具调用前）或 `block`（收尾时），模型回复里应该先用一句话复述你的新指示。
 5. 不想切窗口：直接在对话框发送 `/interrupt 别用方案B，改走A`。对话里会出现一条被拦下的提示（`已写入插话（id=…，待消费 N 条）`）而不是模型回复；`interject list` 里它是 `PENDING`、`source=slash`，`events.log` 记 `outcome=slash_add`。`/interrupt` 单独发返回待消费条数与用法，`/interrupt list` / `/interrupt clear` 看队列 / 清空。
 
 装了什么：
 
 | 位置 | 内容 |
 | --- | --- |
-| `~/.workbuddy/settings.json` | 合并进 4 条 hooks（`hooks` 键之外一个字节都不动；先备份为 `settings.json.bak-interrupt-<时间戳>`） |
-| `~/.workbuddy/interrupt/app/` | 运行时副本（core、hook、CLI、弹窗） |
+| `~/.workbuddy/settings.json` | 合并进 5 条 hooks（含 `SessionStart`；`hooks` 键之外一个字节都不动；先备份为 `settings.json.bak-interrupt-<时间戳>`） |
+| `~/.workbuddy/interrupt/app/` | 运行时副本（core、hook、CLI、弹窗、热键守护与启动器） |
 | `~/.workbuddy/skills/interrupt/SKILL.md` | 模型侧插话协议 |
-| 数据文件 `~/.workbuddy/interrupt/` | `inbox.jsonl`、`cursor.json`、`config.json`、`events.log`（已存在的不覆盖） |
-| 开始菜单 `Programs\Interject 插话.lnk`（仅 Windows，带 tkinter 的 Python） | 快捷方式属性里的 Hotkey = `CTRL+ALT+I`；按下只启动一次弹窗，不留常驻进程 |
+| 数据文件 `~/.workbuddy/interrupt/` | `inbox.jsonl`、`cursor.json`、`config.json`、`events.log`、`widget.log`、`daemon.pid`（已存在的不覆盖） |
+| `daemon.pid` + 命名互斥量（仅 Windows，带 tkinter 的 Python） | `SessionStart` 拉起的轻量 `pythonw` 守护，单实例，监听 `Ctrl+Alt+I`，仅 WorkBuddy 前台生效 |
 
-安装器同时清理旧版常驻方案的残留：`Startup\Interrupt Hotkey.vbs`、计划任务 `InterjectWidget`、以及正在跑的旧弹窗进程。没有开机自启项。
+安装器会删除旧开始菜单热键快捷方式 `Interject 插话.lnk`（避免与守护的 `RegisterHotKey` 争抢 `Ctrl+Alt+I`），并清理旧版残留：`Startup\Interrupt Hotkey.vbs`、计划任务 `InterjectWidget`、以及正在跑的一次性弹窗进程。没有系统开机自启项。
 
 数据目录默认 `~/.workbuddy/interrupt`，可用环境变量 `INTERJECT_HOME` 覆盖；installer、hook、CLI、弹窗共用同一套解析。
 
@@ -88,18 +91,18 @@ python adapters/workbuddy/install.py --hotkey ctrl+alt+j   # 可选：换热键�
 
 - `/interrupt 别用方案B，改走A`：这行字**不会**作为新一轮对话发给模型。`UserPromptSubmit` hook 拦下整条 prompt（输出 `{"decision":"block","reason":"已写入插话（id=…，待消费 N 条）…"}`），把内容写进 `inbox.jsonl`（`source="slash"`），正在跑的回合在下一个边界照常收到 `<user-interjection>`。
 - `/interrupt`（不带内容）：返回当前会话待消费条数 + 用法，同样不进模型。`/interrupt list` 看当前会话待消费列表，`/interrupt clear` 清空当前会话可认领的待消费。
-- 内容两端成对的引号会去掉（`"…"`、`'…'`、`“…”`），引号里的 `"list"` / `"clear"` 当正文；支持多行。不是 `/interrupt` 开头的消息（含 `/interruptx`、句中出现 `/interrupt`）维持原行为：作废残留插话、正常对话。
+- 内容两端成对的引号会去掉（`"…"`、`'…'`、`“…”`），引号里的 `"list"` / `"clear"` 当正文；支持多行。不是 `/interrupt` 开头的消息（含 `/interruptx`、句中出现 `/interrupt`）正常对话，`UserPromptSubmit` 记 `outcome=kept`，**不清空待消费插话**。
 - `/interrupt` 也正好是已安装技能名，WorkBuddy 会先按技能展开 prompt 再触发 hook；hook 两种形态都认（`<command-name>/interrupt</command-name>` + `<command-args>`，或原始 `/interrupt …` 文本），展开后的技能正文随整条 prompt 一起被拦下，不会进模型。协议出处与实测见 [`adapters/workbuddy/README.md`](adapters/workbuddy/README.md)。
 
-**热键弹窗（仅 Windows，需要带 tkinter 的 Python）**
+**热键守护与预热弹窗（仅 Windows，需要带 tkinter 的 Python）**
 
-- **无常驻进程。** 全局热键由开始菜单快捷方式 `Interject 插话.lnk` 的「快捷键」属性提供，Explorer 自己注册，不需要任何守护进程。
-- 按 `Ctrl+Alt+I`：启动一次 `hotkey_popup.pyw`，屏幕中下方弹出置顶面板，上方是当前会话最近 7 条插话列表（`[来源|待消费/已消费/已作废] 时间 摘要`），新对话不显示旧对话历史，已消费与自动作废的条目加删除线并灰显；每条右侧 `×` 点一下就从列表移除该条，并把它写进 `cursor.json` 的 `deleted` 与 `voided`（全局作废，保留 `inbox.jsonl` 历史，弹窗保持打开方便连删）；下方是原来的输入框，显示当前会话「待消费 N 条」。`Enter` 把文本连同当前会话 id 写进 `inbox.jsonl`（`source="hotkey"`）后**进程立即退出**；空闲时会话 id 留空，由下一次 hook 认领；`Esc` 直接退出不写；空白回车不写、窗口留着。
-- 也可以不等热键：`interject popup` 立刻脱离当前 shell 起一次弹窗并返回；`interject stop` 关掉当前开着的弹窗（幂等）。
-- 单实例：弹窗启动时抢一个命名互斥量，已有弹窗开着就记日志、尝试把它置前，然后自己直接退出，不会双开。进程退出时删掉自己的 `widget.pid`；残留的 stale pid 文件不阻塞下次启动。
-- 改热键：`python install.py --hotkey ctrl+alt+j`（会同时写回 `config.json`），或直接编辑 `~/.workbuddy/interrupt/config.json` 的 `"hotkey"` 后重跑 `install.py`。支持 `CTRL` / `ALT` / `SHIFT` + 字母 / 数字 / F1–F12，至少要有一个 CTRL 或 ALT（Windows 快捷方式热键的限制）。
-- 快捷方式丢了或热键没反应：重跑 `install.py`；热键被别的程序占用时改用 `interject popup` / `interject add`。
-- 隐藏启动脚本 `~/.workbuddy/interrupt/app/widget/start_widget.vbs`（快捷方式指向它）：用 `pythonw.exe` 隐藏起弹窗然后自己结束，无黑框。
+- **随 WorkBuddy 启动即待命。** `SessionStart` hook 调用极简启动器 `bin/start_hotkey_daemon.py`：检查 `daemon.pid` 与命名互斥量，已在跑就直接返回 0（实测 <0.2s），否则以 `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW` 拉起 `widget/hotkey_daemon.pyw`，最多等 1s 确认 `hotkey.daemon.ready`。不通过后台任务工具启动，不在 WorkBuddy 侧边栏出现，也没有系统开机自启项。
+- **仅 WorkBuddy 前台生效。** 守护线程 `RegisterHotKey(None, 1, MOD_CONTROL|MOD_ALT, VK_I)` + `GetMessageW`；收到热键时用 `GetForegroundWindow` → `GetWindowThreadProcessId` → 进程名 `WorkBuddy-app`（大小写不敏感）或窗口标题含 `WorkBuddy` 判定，前台不是 WorkBuddy 就记 `hotkey.ignored` 并忽略，不弹窗、不抢别的软件。
+- **近乎即时。** 启动时一次性创建隐藏 Tk root 与可复用的 `PopupUI`，热键线程经 `root.after(0, ...)` 切回 Tk 主线程直接 `show()`，自动聚焦输入框。`widget.log` 记 `hotkey.pressed` 与 `popup.shown`（均带 `ts_epoch`）供测延迟。
+- 面板上方是当前会话最近 7 条插话列表（`[来源|待消费/已消费/已作废] 时间 摘要`），新对话不显示旧对话历史，已消费与历史已作废条目加删除线并灰显；每条右侧 `×` 点一下就从列表移除该条，并把它写进 `cursor.json` 的 `deleted` 与 `voided`（全局作废，保留 `inbox.jsonl` 历史，弹窗保持打开方便连删）；下方输入框显示当前会话「待消费 N 条」。`Enter` 把文本连同当前会话 id 写进 `inbox.jsonl`（`source="hotkey"`）后**隐藏弹窗、刷新列表、进程继续待命**；空闲时会话 id 留空，由下一次 hook 认领；`Esc` 隐藏继续待命；空白回车不写、窗口留着。
+- 单实例：守护持有 `Local\interject_daemon_<数据目录哈希>` 与 `Local\interject_popup_<哈希>` 两个命名互斥量，第二个守护直接退出；写 `daemon.pid` 与 `widget.pid`，退出时清理。stale pid 不阻塞重启。
+- 改热键：`python install.py --hotkey ctrl+alt+j`（写回 `config.json` 并重启守护），或编辑 `config.json` 的 `"hotkey"` 后重跑 `install.py`；也可用 `INTERJECT_HOTKEY` 环境变量临时覆盖。支持 `CTRL` / `ALT` / `SHIFT` + 字母 / 数字 / F1–F12，至少要有一个 CTRL 或 ALT。
+- 热键没反应：先 `interject daemon status` 看守护是否在跑、`widget.log` 尾部是否有 `hotkey.daemon.ready` / `hotkey.ignored` / `hotkey.daemon.register_failed`；`interject daemon start` 可手动拉起，`interject popup` / `interject add` 永远可用。旧 `Interject 插话.lnk` 由安装器删除，避免占用同一热键。
 
 **CLI（全平台）**
 
@@ -107,6 +110,9 @@ python adapters/workbuddy/install.py --hotkey ctrl+alt+j   # 可选：换热键�
 "%USERPROFILE%\.workbuddy\interrupt\app\bin\interject.cmd" add "别改测试文件，只改源码"
 "%USERPROFILE%\.workbuddy\interrupt\app\bin\interject.cmd" popup
 "%USERPROFILE%\.workbuddy\interrupt\app\bin\interject.cmd" stop
+"%USERPROFILE%\.workbuddy\interrupt\app\bin\interject.cmd" daemon start
+"%USERPROFILE%\.workbuddy\interrupt\app\bin\interject.cmd" daemon stop
+"%USERPROFILE%\.workbuddy\interrupt\app\bin\interject.cmd" daemon status
 "%USERPROFILE%\.workbuddy\interrupt\app\bin\interject.cmd" list
 "%USERPROFILE%\.workbuddy\interrupt\app\bin\interject.cmd" clear
 "%USERPROFILE%\.workbuddy\interrupt\app\bin\interject.cmd" status
@@ -114,19 +120,19 @@ python adapters/workbuddy/install.py --hotkey ctrl+alt+j   # 可选：换热键�
 
 macOS / Linux 用 `~/.workbuddy/interrupt/app/bin/interject`，或任何平台都行：`python ~/.workbuddy/interrupt/app/bin/interject.py add "…"`。
 
-- `add`（无参数时读 stdin；活跃会话内带 `sid`，空闲时留空待 hook 认领）、`popup`（无参数时默认走这条；脱离 shell 后立即返回，已开着则提示「已打开」返回 0）、`stop`、`list`（`PENDING` / `consumed` / `voided` / `deleted`）、`clear`（作废当前会话可认领的待消费插话，历史保留）、`status`（当前会话待消费数、热键、弹窗是否在跑、`widget.log` 与 `events.log` 尾部）。
-- `popup` 仅 Windows；其它平台明确报错并返回非 0（用 `add`）。
+- `add`（无参数时读 stdin；活跃会话内带 `sid`，空闲时留空待 hook 认领）、`popup`（无参数时默认走这条；脱离 shell 后立即返回，daemon 待命时不重复弹窗）、`stop`（关掉一次性弹窗，不动 daemon）、`daemon start|stop|status`（管理驻留热键守护）、`list`（`PENDING` / `consumed` / `voided` / `deleted`）、`clear`（作废当前会话可认领的待消费插话，历史保留）、`status`（当前会话待消费数、热键、守护与弹窗状态、`widget.log` 与 `events.log` 尾部）。
+- `popup` 与 `daemon` 仅 Windows；其它平台明确报错并返回非 0（用 `add`）。
 
-**平台降级**：热键弹窗仅 Windows。macOS / Linux、或者 Windows 上找不到带 tkinter 的 Python 时，`install.py` 不报错，打印提示并降级为纯 CLI 模式（不创建快捷方式）。`--autostart` / `--no-autostart` 已废弃，只为兼容旧脚本保留，只会打印废弃提示并照常清理旧残留。
+**平台降级**：热键守护仅 Windows。macOS / Linux、或者 Windows 上找不到带 tkinter 的 Python 时，`install.py` 不报错，打印提示并降级为纯 CLI 模式（不安装守护、不删除 .lnk 之外的东西）。`--autostart` / `--no-autostart` 已废弃，只为兼容旧脚本保留，只会打印废弃提示并照常清理旧残留。
 
 ## 限制（如实）
 
 - **不能打断正在流式生成的 thinking / 文本**；插话只在回合边界生效：下一个工具调用前、一次工具返回后、回合结束前。机理见 [`docs/DESIGN.md`](docs/DESIGN.md) 第 7 节。
-- 整个回合都不调用工具且已经结束时，插话留在收件箱，等该会话下一次边界；你在对话框里直接发新消息会让当前会话可认领的残留插话作废。
-- `/interrupt` 走同一条队列与边界，不能打断正在流式生成的 thinking / 文本；空闲时发 `/interrupt` 写下的插话没有回合可注入，下一条普通消息会把它作废。桌面端「回合运行中输入框能不能发送」取决于 WorkBuddy UI（有的版本会把运行中发的消息排队到回合结束才提交），这一步没有自动化端到端验证；若被排队，就改用热键或 `interject add`。
+- 整个回合都不调用工具且已经结束时，插话留在收件箱，等该会话下一次边界；你在对话框里直接发普通消息不会清掉它，后续边界仍会注入。
+- `/interrupt` 走同一条队列与边界，不能打断正在流式生成的 thinking / 文本；空闲时发 `/interrupt` 写下的插话没有回合可注入，会留在收件箱等下一个边界（不会因普通消息被作废）。桌面端「回合运行中输入框能不能发送」取决于 WorkBuddy UI（有的版本会把运行中发的消息排队到回合结束才提交），这一步没有自动化端到端验证；若被排队，就改用热键或 `interject add`。
 - 你手动点「停止」时，引擎会丢弃 `Stop` hook 的 block，插话留在队列，等下次工具调用再注入。
 - **子代理不消费也不接收插话**（子代理事件带父会话 id，让它消费会吞掉消息）；纠正发生在主会话的下一步。
-- 自动作废按会话划范围：在对话框发新消息只作废当前会话可认领的待消费插话；弹窗点 `×` 的手动删除是全局的（从当前会话列表移除并全局作废），自动作废的条目仍以删除线灰显。
+- 只有弹窗点 `×` 与显式 `clear`（`/interrupt clear` / `interject clear`）会清除待消费插话；弹窗点 `×` 全局删除并写 `deleted` 与 `voided`，历史 `inbox.jsonl` 保留。旧的 `voided` 条目若在列表里仍以删除线灰显，可点 `×` 移除。
 - hook 每次调用是一个新 Python 进程。经 Git Bash 实测 8 次为 209–253 ms（中位 217 ms），空闲后首次最高约 0.5 s，这笔开销加到每个工具调用上。介意的话可以在 `settings.json` 里删掉 `hooks.PostToolUse`，或只在需要时安装。
 - 注入文本是提示，不是硬约束：模型偶尔会无视「立刻停」。重新插一条更明确的通常管用。
 - Windows 上依赖 Git Bash；hook 命令里写的是安装时选中的 Python 绝对路径，换 / 升级 Python 后要重跑 `install.py`。
@@ -135,7 +141,7 @@ macOS / Linux 用 `~/.workbuddy/interrupt/app/bin/interject`，或任何平台�
 ## 安全说明
 
 - 全部本地：不联网、不上传、无遥测。hook 只读写数据目录里的文件。
-- **安装会修改 `~/.workbuddy/settings.json`**：只在 `hooks` 键下追加 4 条指向 `interject_hook.py` 的条目，其余键和别人的 hooks 原样保留；改前备份为 `settings.json.bak-interrupt-<时间戳>`，写入临时文件并重新解析校验后再原子替换，失败回滚到原始字节。卸载（`uninstall.py`）只移除带 `interject_hook.py` 的条目，同样先备份。
+- **安装会修改 `~/.workbuddy/settings.json`**：只在 `hooks` 键下合并 5 条 hooks（4 条 `interject_hook.py` + 1 条 `SessionStart` 的 `start_hotkey_daemon.py`），其余键和别人的 hooks 原样保留；改前备份为 `settings.json.bak-interrupt-<时间戳>`，写入临时文件并重新解析校验后再原子替换，失败回滚到原始字节。卸载（`uninstall.py`）只移除这两类条目，同样先备份。
 - 插话原文会进入模型上下文，等价于你自己发的消息；`inbox.jsonl` 存的是你的原话，共享机器上注意家目录权限。`events.log` 只记元数据（长度、id、outcome、工具名），不记正文。
 - hook 命令只执行那条 python 脚本并以 `exit 0` 结尾，不拼接用户输入；路径在安装时单引号转义（含空格与单引号）。
 - 收件箱建议只写给你的 agent 的话；任何能写你数据目录的本地进程都能伪造插话，这超出了本工具能防的范围。
@@ -143,11 +149,11 @@ macOS / Linux 用 `~/.workbuddy/interrupt/app/bin/interject`，或任何平台�
 ## 卸载
 
 ```bash
-python adapters/workbuddy/uninstall.py          # 移除 hooks、技能、运行时、开始菜单快捷方式、旧残留；保留数据
+python adapters/workbuddy/uninstall.py          # 移除 hooks、技能、运行时、旧快捷方式、旧残留，停掉热键守护；保留数据
 python adapters/workbuddy/uninstall.py --purge  # 连收件箱、游标、日志一起删
 ```
 
-卸载会删掉开始菜单快捷方式、`Startup\Interrupt Hotkey.vbs`（若存在）、计划任务 `InterjectWidget`（若存在），并结束正在跑的弹窗。卸载后重启 WorkBuddy 生效。想手工恢复 settings：把 `~/.workbuddy/settings.json.bak-interrupt-*` 覆盖回去。
+卸载会停止热键守护、删掉旧开始菜单快捷方式、`Startup\Interrupt Hotkey.vbs`（若存在）、计划任务 `InterjectWidget`（若存在），并结束正在跑的一次性弹窗。卸载后重启 WorkBuddy 生效。想手工恢复 settings：把 `~/.workbuddy/settings.json.bak-interrupt-*` 覆盖回去。
 
 ## 常见问题
 
@@ -158,7 +164,7 @@ python adapters/workbuddy/uninstall.py --purge  # 连收件箱、游标、日志
 插话没写进收件箱（`interject list` 看），或者写插话的会话不是主会话（日志里看 `skip_subagent`）。给主会话换了自定义 agent 名的话，在 `config.json` 加 `"main_agent_types": ["你的名字", "cli"]`。
 
 **Q：按热键没反应？**
-先确认快捷方式还在：`%APPDATA%\Microsoft\Windows\Start Menu\Programs\Interject 插话.lnk` 的「属性 → 快捷键」里是 `Ctrl+Alt+I`（重跑 `install.py` 会重建）。再直接跑 `interject popup` 看弹窗能不能起来、`interject status` 看弹窗状态与 `widget.log` 尾部。弹窗只在按下那一刻存在，平时查不到常驻进程是正常的。改用 `interject add "…"` 永远可用。
+先跑 `interject daemon status`：守护没在跑就 `interject daemon start`，或重开 WorkBuddy 让 `SessionStart` 拉起。再看 `widget.log` 尾部：`hotkey.daemon.ready` 表示已待命，`hotkey.ignored` 表示按下时 WorkBuddy 不在前台，`hotkey.daemon.register_failed` 表示热键被别的程序占用（改 `config.json` 后重跑 `install.py`）。`interject popup` 与 `interject add "…"` 永远可用。
 
 **Q：模型收到了插话却继续原方向？**
 确认 `~/.workbuddy/skills/interrupt/SKILL.md` 存在（重跑 `install.py` 会写上）；再插一条更明确、更短的。
@@ -179,13 +185,13 @@ python adapters/workbuddy/uninstall.py --purge  # 连收件箱、游标、日志
 
 ## English (short)
 
-**interject** lets you cut into a running AI agent turn with a one-line correction. You write the correction through a one-shot hotkey popup (Windows, `Ctrl+Alt+I`, started by a Start Menu shortcut's Hotkey property), the dialog command `/interrupt <text>` (the `UserPromptSubmit` hook blocks the prompt, writes it to the inbox and never sends it to the model), or a tiny CLI; a host hook delivers it at the next turn boundary as a `<user-interjection>` message, and the bundled skill tells the model to stop, restate the new direction, replan and continue. No resident process: the popup starts on demand, writes the inbox on Enter and exits at once; there is no autostart and nothing lingers in the background.
+**interject** lets you cut into a running AI agent turn with a one-line correction. You write the correction through a pre-warmed low-latency hotkey popup (Windows, `Ctrl+Alt+I`, handled by a lightweight resident daemon started from WorkBuddy's `SessionStart` hook and active only while WorkBuddy is foreground), the dialog command `/interrupt <text>` (the `UserPromptSubmit` hook blocks the prompt, writes it to the inbox and never sends it to the model), or a tiny CLI; a host hook delivers it at the next turn boundary as a `<user-interjection>` message, and the bundled skill tells the model to stop, restate the new direction, replan and continue. Ordinary conversation prompts never discard pending interjections; only popup `×` or explicit `clear` removes them. No OS autostart and no background task shown in WorkBuddy's sidebar.
 
 Honest scope:
 
-- A `SKILL.md` alone cannot do this. Delivery relies on host hooks (`PreToolUse` deny, `PostToolUse` additionalContext, `Stop` block, `UserPromptSubmit` void).
+- A `SKILL.md` alone cannot do this. Delivery relies on host hooks (`PreToolUse` deny, `PostToolUse` additionalContext, `Stop` block, `UserPromptSubmit` keep, `SessionStart` daemon launcher).
 - It cannot interrupt a streaming response or in-progress thinking. Injections take effect at tool boundaries or before the agent ends its turn.
-- Only the WorkBuddy desktop adapter (tested on 5.13.2, Windows) ships today. The popup is Windows-only; on other platforms or without tkinter, installation degrades gracefully to CLI-only.
+- Only the WorkBuddy desktop adapter (tested on 5.13.2, Windows) ships today. The daemon and popup are Windows-only; on other platforms or without tkinter, installation degrades gracefully to CLI-only.
 - Installing edits `~/.workbuddy/settings.json` (hooks key only, backed up first, fully reversible with `uninstall.py`).
 
 Install: `python adapters/workbuddy/install.py`, restart WorkBuddy, then use the hotkey or `interject add "..."`. Design notes: [`docs/DESIGN.md`](docs/DESIGN.md). Tests: `python -m unittest discover -s adapters/workbuddy/tests -v`.

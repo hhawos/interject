@@ -91,20 +91,35 @@ class TestShortcutHotkey(unittest.TestCase):
             with self.assertRaises(ValueError, msg=bad):
                 installer.build_shortcut_hotkey(bad)
 
-    def test_shortcut_properties(self):
-        app = Path(r"C:\Users\A B\.workbuddy\interrupt\app")
-        vbs = app / "widget" / "start_widget.vbs"
-        spec = installer.programs_shortcut_spec(installer._system32("wscript.exe"), vbs, app, "CTRL+ALT+I")
-        self.assertTrue(spec["TargetPath"].lower().endswith("wscript.exe"))
-        self.assertEqual(spec["Arguments"], f'"{vbs}"')
-        self.assertEqual(spec["WorkingDirectory"], str(app))
-        self.assertEqual(spec["WindowStyle"], 7)
-        self.assertEqual(spec["Hotkey"], "CTRL+ALT+I")
+    def test_shortcut_path_is_only_for_legacy_removal(self):
         self.assertEqual(installer.shortcut_path().name, "Interject 插话.lnk")
         self.assertEqual(installer.shortcut_path().parent.name, "Programs")
+        self.assertFalse(hasattr(installer, "install_shortcut"))
 
-    def test_vbs_string_escaping(self):
-        self.assertEqual(installer._vbs_str('a"b'), '"a""b"')
+    def test_build_session_start_command(self):
+        cmd = installer.build_session_start_command(
+            r"C:\Program Files\Python312\python.exe",
+            r"C:\Users\A B\.workbuddy\interrupt\app\bin\start_hotkey_daemon.py")
+        self.assertIn("P='C:/Program Files/Python312/python.exe'", cmd)
+        self.assertIn("'C:/Users/A B/.workbuddy/interrupt/app/bin/start_hotkey_daemon.py'", cmd)
+        self.assertTrue(cmd.endswith("exit 0"))
+        self.assertIn('[ -x "$P" ] || P=python', cmd)
+
+    def test_is_our_hook_recognizes_daemon_launcher(self):
+        self.assertTrue(installer.is_our_hook({"command": installer.build_session_start_command(
+            "/usr/bin/python3", "/opt/bin/start_hotkey_daemon.py")}))
+        self.assertFalse(installer.is_our_hook({"command": "echo other"}))
+
+
+class TestParseHotkey(unittest.TestCase):
+    def test_default_and_custom(self):
+        self.assertEqual(core.parse_hotkey("ctrl+alt+i"), (core.MOD_CONTROL | core.MOD_ALT, ord("I")))
+        self.assertEqual(core.parse_hotkey("ctrl+shift+f5"), (core.MOD_CONTROL | core.MOD_SHIFT, 0x74))
+
+    def test_rejects_invalid(self):
+        for bad in ("", "shift+i", "ctrl+alt+space", "win+i"):
+            with self.assertRaises(ValueError, msg=bad):
+                core.parse_hotkey(bad)
 
 
 class TestHotkeyResolution(unittest.TestCase):

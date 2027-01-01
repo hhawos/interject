@@ -202,20 +202,33 @@ class TestStop(HookTestBase):
 
 
 class TestUserPromptSubmit(HookTestBase):
-    def test_voids_pending(self):
-        e1 = self.add("过期插话 1")
+    def test_plain_prompt_keeps_pending_and_later_boundary_injects(self):
+        e1 = self.add("保留插话 1")
         time.sleep(0.01)
-        e2 = self.add("过期插话 2")
+        e2 = self.add("保留插话 2")
         out = self.hook("UserPromptSubmit", prompt="我自己在对话框里说了")
-        self.assertIsNone(out)
+        self.assertIsNone(out, "普通对话消息不阻断")
         st = self.state()
-        self.assertEqual(set(st["voided"]), {e1["id"], e2["id"]})
-        # 任何会话都不再收到
-        self.assertIsNone(self.hook("PreToolUse", tool_name="Bash", session_id="sess-A"))
-        self.assertIsNone(self.hook("PreToolUse", tool_name="Bash", session_id="sess-Z"))
+        self.assertEqual(st["voided"], [])
         fired = [x for x in self.events() if x.get("event") == "hook.fired"]
-        self.assertEqual(fired[0]["outcome"], "void")
+        self.assertEqual(fired[0]["outcome"], "kept")
         self.assertEqual(fired[0]["count"], 2)
+        # 同一会话的下一个边界照常注入
+        nxt = self.hook("PreToolUse", tool_name="Bash", session_id="sess-A")
+        reason = nxt["hookSpecificOutput"]["permissionDecisionReason"]
+        self.assertIn("保留插话 1", reason)
+        self.assertIn("保留插话 2", reason)
+        self.assertEqual(self.state()["sessions"]["sess-A"]["consumed"], [e1["id"], e2["id"]])
+
+    def test_kept_pending_survives_multiple_messages_and_other_boundaries(self):
+        e = self.add("排队等 Stop 的插话")
+        for i in range(3):
+            self.assertIsNone(self.hook("UserPromptSubmit", prompt=f"普通对话 {i}"))
+        self.assertEqual(self.state()["voided"], [])
+        out = self.hook("Stop", stop_hook_active=False)
+        self.assertEqual(out["decision"], "block")
+        self.assertIn("排队等 Stop 的插话", out["reason"])
+        self.assertIn(e["id"], self.state()["sessions"]["sess-A"]["consumed"])
 
     def test_no_pending_no_void(self):
         self.assertIsNone(self.hook("UserPromptSubmit", prompt="hi"))
@@ -337,13 +350,16 @@ class TestSlashInterrupt(HookTestBase):
         self.assertEqual(out["decision"], "block")
         self.assertEqual(self.inbox()[-1]["text"], "包在标签里")
 
-    def test_plain_prompts_still_void_and_never_block(self):
+    def test_plain_prompts_never_void_and_never_block(self):
         for prompt in ("/interruptx 不是命令", "/interrupt-other hi", "先别动，我跟你说 /interrupt 怎么用", "正常一句话", ""):
-            e = self.add("残留插话")
+            e = self.add("排队插话")
             out = self.hook("UserPromptSubmit", prompt=prompt)
             self.assertIsNone(out, f"prompt={prompt!r}")
-            self.assertIn(e["id"], self.state()["voided"], f"prompt={prompt!r}")
-        self.assertEqual(len(self.inbox()), 5)
+            self.assertEqual(self.state()["voided"], [], f"prompt={prompt!r}")
+            self.assertIn(e["id"], [m["id"] for m in self.inbox()])
+        # 队列里 5 条都还在，下一条 PostToolUse 边界一次性注入
+        nxt = self.hook("PostToolUse", tool_name="Bash")
+        self.assertEqual(nxt["hookSpecificOutput"]["additionalContext"].count("<user-interjection"), 5)
 
 
 class TestSessionScoping(HookTestBase):
@@ -372,17 +388,17 @@ class TestSessionScoping(HookTestBase):
         self.assertEqual(self.inbox_rows()[0]["sid"], "sess-A")
         self.assertIsNone(self.hook("PreToolUse", tool_name="Bash", session_id="sess-B"))
 
-    def test_user_prompt_submit_does_not_void_other_session(self):
+    def test_user_prompt_submit_keeps_both_sessions(self):
         a = self.slash("A 的插话", "sess-A")
         b = self.slash("B 的插话", "sess-B")
         self.assertEqual(a["decision"], "block")
         self.assertEqual(b["decision"], "block")
         self.assertIsNone(self.hook("UserPromptSubmit", prompt="B 自己说话", session_id="sess-B"))
-        rows = self.inbox_rows()
-        self.assertEqual(set(self.state()["voided"]), {rows[-1]["id"]})
-        self.assertNotIn(rows[0]["id"], self.state()["voided"])
+        self.assertEqual(self.state()["voided"], [])
         out_a = self.hook("PreToolUse", tool_name="Bash", session_id="sess-A")
         self.assertIn("A 的插话", out_a["hookSpecificOutput"]["permissionDecisionReason"])
+        out_b = self.hook("PreToolUse", tool_name="Bash", session_id="sess-B")
+        self.assertIn("B 的插话", out_b["hookSpecificOutput"]["permissionDecisionReason"])
 
     def test_slash_status_list_and_clear_are_per_session(self):
         self.slash("A 的插话", "sess-A")
@@ -473,13 +489,15 @@ class TestCli(HookTestBase):
 
 class TestSettingsMerge(unittest.TestCase):
     CMD = "P='/usr/local/bin/python3'; [ -x \"$P\" ] || P=python; \"$P\" '/opt/interject/hooks/interject_hook.py' 2>/dev/null; exit 0"
+    SESSION_CMD = "P='/usr/local/bin/python3'; [ -x \"$P\" ] || P=python; \"$P\" -S '/opt/interject/bin/start_hotkey_daemon.py' 2>/dev/null; exit 0"
 
     def test_preserves_foreign_hooks_and_keys(self):
         existing = {
             "PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "echo other"}]}],
             "Stop": [{"hooks": [{"type": "command", "command": "echo stop-other"}]}],
+            "SessionStart": [{"hooks": [{"type": "command", "command": "echo session-other"}]}],
         }
-        merged = installer.merged_hooks(existing, self.CMD)
+        merged = installer.merged_hooks(existing, self.CMD, self.SESSION_CMD)
         self.assertEqual(merged["PreToolUse"][0]["hooks"][0]["command"], "echo other")
         self.assertEqual(len(merged["PreToolUse"]), 2)
         self.assertIn(installer.MARKER, merged["PreToolUse"][1]["hooks"][0]["command"])
@@ -488,22 +506,25 @@ class TestSettingsMerge(unittest.TestCase):
         self.assertEqual(len(merged["PostToolUse"]), 1)
         self.assertEqual(len(merged["UserPromptSubmit"]), 1)
         self.assertEqual(merged["PreToolUse"][1]["matcher"], "*")
+        self.assertEqual(merged["SessionStart"][0]["hooks"][0]["command"], "echo session-other")
+        self.assertIn(installer.DAEMON_MARKER, merged["SessionStart"][1]["hooks"][0]["command"])
 
     def test_idempotent(self):
-        m1 = installer.merged_hooks(None, self.CMD)
-        m2 = installer.merged_hooks(m1, self.CMD)
+        m1 = installer.merged_hooks(None, self.CMD, self.SESSION_CMD)
+        m2 = installer.merged_hooks(m1, self.CMD, self.SESSION_CMD)
         self.assertEqual(json.dumps(m1, sort_keys=True), json.dumps(m2, sort_keys=True))
 
     def test_strip_only_ours(self):
         mixed = installer.merged_hooks(
-            {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "echo keep"}]}]}, self.CMD)
+            {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "echo keep"}]}]},
+            self.CMD, self.SESSION_CMD)
         clean, removed = installer.strip_our_hooks(mixed)
-        self.assertEqual(removed, 4)
+        self.assertEqual(removed, 5)
         self.assertEqual(clean, {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "echo keep"}]}]})
 
     def test_strip_all_returns_empty(self):
-        clean, removed = installer.strip_our_hooks(installer.merged_hooks(None, self.CMD))
-        self.assertEqual(removed, 4)
+        clean, removed = installer.strip_our_hooks(installer.merged_hooks(None, self.CMD, self.SESSION_CMD))
+        self.assertEqual(removed, 5)
         self.assertEqual(clean, {})
 
     def test_hook_command_shape(self):

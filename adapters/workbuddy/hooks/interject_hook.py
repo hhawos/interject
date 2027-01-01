@@ -9,7 +9,8 @@ Events handled:
   PostToolUse       pending interjections -> additionalContext (no block)
   Stop              pending interjections -> {"decision":"block","reason":...}
   UserPromptSubmit  `/interrupt ...` slash command -> write inbox, block prompt
-                    any other prompt -> void every still-pending interjection
+                    any other prompt -> keep pending interjections (never auto-void)
+  SessionStart      no output (hotkey daemon is started by a dedicated launcher)
 """
 from __future__ import annotations
 
@@ -145,7 +146,7 @@ def slash_usage() -> str:
         "  /interrupt 内容      写入一条插话，给当前正在运行的回合在下一个边界处理\n"
         "  /interrupt list      查看待消费插话\n"
         "  /interrupt clear     清空待消费插话\n"
-        f"也可以用热键 {hotkey}（开始菜单快捷方式）或 interject add \"…\"。"
+        f"也可以用热键 {hotkey}（WorkBuddy 前台生效）或 interject add \"…\"。"
     )
 
 
@@ -214,11 +215,12 @@ def handle(data: dict) -> None:
         inbox = core.load_inbox()
 
         if event == "UserPromptSubmit":
-            ids = [m["id"] for m in core.pending_all(st, inbox, sid)]
-            if ids:
-                st.setdefault("voided", []).extend(ids)
-                core.save_state(st)
-            log(event="hook.fired", hook_event=event, session_id=sid, tool=tool, outcome="void" if ids else "none", count=len(ids))
+            # Ordinary conversation messages must never discard queued interjections.
+            # They stay pending and are delivered at the next PreToolUse / PostToolUse / Stop
+            # boundary. Only popup `×` and explicit `clear` remove entries.
+            pend = core.pending_for(st, sid, inbox)
+            log(event="hook.fired", hook_event=event, session_id=sid, tool=tool,
+                outcome="kept" if pend else "none", count=len(pend))
             return
 
         pend = core.pending_for(st, sid, inbox)

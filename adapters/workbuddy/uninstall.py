@@ -4,11 +4,11 @@
     python uninstall.py [--purge]
 
 Removes: our hook entries from ~/.workbuddy/settings.json (backed up first),
-~/.workbuddy/interrupt/app/, ~/.workbuddy/skills/interrupt/, the Windows Start
-Menu shortcut (Interject 插话.lnk) plus leftovers of the old resident design
+~/.workbuddy/interrupt/app/, ~/.workbuddy/skills/interrupt/, the old Windows
+Start Menu shortcut (Interject 插话.lnk) plus leftovers of older designs
 (Startup\\Interrupt Hotkey.vbs, the InterjectWidget scheduled task), and stops
-any running popup. Keeps user data (inbox.jsonl, cursor.json, config.json,
-events.log, widget.log) unless --purge.
+the hotkey daemon and any running popup. Keeps user data (inbox.jsonl,
+cursor.json, config.json, events.log, widget.log) unless --purge.
 Data dir follows INTERJECT_HOME when set (same resolution as core.data_dir()).
 """
 from __future__ import annotations
@@ -25,14 +25,18 @@ core = ins._core
 
 
 def stop_popup() -> str:
-    """Kill a running popup (pid file + command-line match). Idempotent."""
+    """Kill the hotkey daemon and any running one-shot popup. Idempotent."""
+    msgs: list[str] = []
     try:
+        killed = core.stop_daemon()
+        if killed:
+            msgs.append("已停止热键守护 pid=" + ", ".join(str(x) for x in killed))
         killed = core.stop_popup()
+        if killed:
+            msgs.append("已关闭插话弹窗 pid=" + ", ".join(str(x) for x in killed))
     except Exception as e:  # noqa: BLE001
-        return f"关闭弹窗失败: {type(e).__name__}: {e}"
-    if not killed:
-        return "没有正在运行的插话弹窗"
-    return "已关闭插话弹窗 pid=" + ", ".join(str(x) for x in killed)
+        return f"关闭失败: {type(e).__name__}: {e}"
+    return "；".join(msgs) if msgs else "没有正在运行的热键守护或插话弹窗"
 
 
 def remove_shortcut() -> str:
@@ -99,7 +103,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.purge:
             purge_msg = rmtree(ins.data_root())
         else:
-            for leftover in (core.WIDGET_PID,):
+            for leftover in (core.WIDGET_PID, core.DAEMON_PID):
                 try:
                     (ins.data_root() / leftover).unlink()
                 except OSError:

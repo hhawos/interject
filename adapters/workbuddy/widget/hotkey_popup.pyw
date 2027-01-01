@@ -1,25 +1,22 @@
-"""Interject popup (WorkBuddy adapter, Windows only). One-shot, no resident process.
+"""Interject popup UI (WorkBuddy adapter, Windows only).
 
-Every trigger starts a fresh process: press the Start Menu shortcut hotkey
-(default Ctrl+Alt+I, registered by Explorer through the shortcut's Hotkey
-property), run `interject popup`, or run start_widget.vbs. The process:
+`PopupUI` builds the pre-warmed Tk panel once. The one-shot `main()` takes the
+single-instance mutex, shows the panel, then exits on Enter/Esc; the resident
+`hotkey_daemon.pyw` reuses the same PopupUI, hides it on Enter/Esc and keeps
+waiting for the next hotkey.
 
-  1. takes the single-instance mutex (second launch just logs and exits),
-  2. shows a small always-on-top panel: a scrollable list of recent
-     interjections on top, the original input box below,
-  3. each row shows `[source|status] time summary` for the current session;
+Panel behavior:
+  1. small always-on-top panel: scrollable list of recent interjections on top,
+     input box below,
+  2. each row shows `[source|status] time summary` for the current session;
      consumed and voided rows are struck through and greyed out; `×` removes
      one row from the list and globally voids it (cursor.json only, inbox.jsonl
      history is kept) and refreshes the list without closing,
-  4. Enter  -> append the text to inbox.jsonl (source="hotkey") and exit at once,
-     Esc    -> exit without writing.
+  3. Enter -> append text to inbox.jsonl (source="hotkey"), Esc -> cancel.
 
-Nothing stays in the background after that. No RegisterHotKey, no polling loop,
-no third-party dependencies (tkinter + ctypes only).
-
-Needs Windows and a Python with tkinter (pythonw.exe for no console). On any
-other platform main() returns non-zero with a hint; use `interject add "..."`
-instead.
+No third-party dependencies (tkinter + ctypes only). Needs Windows and a Python
+with tkinter (pythonw.exe for no console). On any other platform main() returns
+non-zero with a hint; use `interject add "..."` instead.
 """
 from __future__ import annotations
 
@@ -44,6 +41,10 @@ if IS_WINDOWS:
 
     user32 = ctypes.WinDLL("user32", use_last_error=True)
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    user32.GetParent.argtypes = [wt.HWND]
+    user32.GetParent.restype = wt.HWND
+    user32.SetForegroundWindow.argtypes = [wt.HWND]
+    user32.SetFocus.argtypes = [wt.HWND]
 else:  # keep the module importable for tests on other platforms
     ctypes = None
     wt = None
@@ -64,6 +65,7 @@ STATUS_LABEL = {"pending": "待消费", "consumed": "已消费", "voided": "已�
 def widget_log(rec: dict) -> None:
     rec = dict(rec)
     rec.setdefault("ts", core.now_iso())
+    rec.setdefault("ts_epoch", round(time.time(), 3))
     try:
         path = core.data_dir() / LOG_NAME
         if path.exists() and path.stat().st_size > 256 * 1024:
@@ -283,6 +285,187 @@ class ListPanel:
         return views
 
 
+class PopupUI:
+    """Pre-built Tk popup panel shared by the one-shot popup and the resident daemon.
+
+    `resident=False`: close() destroys the root and ends mainloop (one-shot exit).
+    `resident=True`: close() hides the window, refreshes the list and keeps the Tk
+    mainloop alive so the next hotkey press shows the same pre-warmed panel.
+    """
+
+    def __init__(self, tk, resident: bool = False):
+        self.tk = tk
+        self.resident = resident
+        self.code = 0
+        self.state: dict = {"reason": "error", "id": None}
+        self.root = tk.Tk()
+        self.root.withdraw()
+        self.root.overrideredirect(True)
+        self.root.configure(bg=BG)
+        try:
+            self.root.attributes("-topmost", True)
+            self.root.attributes("-alpha", 0.97)
+        except Exception:
+            pass
+        if IS_WINDOWS:
+            # Never steal foreground at daemon startup; show() activates explicitly.
+            try:
+                hwnd = user32.GetParent(self.root.winfo_id()) or self.root.winfo_id()
+                user32.GetWindowLongW.argtypes = [wt.HWND, ctypes.c_int]
+                user32.GetWindowLongW.restype = ctypes.c_long
+                user32.SetWindowLongW.argtypes = [wt.HWND, ctypes.c_int, ctypes.c_long]
+                style = user32.GetWindowLongW(hwnd, -20)  # GWL_EXSTYLE
+                user32.SetWindowLongW(hwnd, -20, style | 0x08000000)  # WS_EX_NOACTIVATE
+            except Exception:
+                pass
+
+        self.frame = tk.Frame(self.root, bg=BG, highlightthickness=2,
+                              highlightbackground=ACCENT, highlightcolor=ACCENT)
+        self.frame.pack(fill="both", expand=True)
+        self.panel: ListPanel | None = None
+
+        def on_delete(mid: str):
+            try:
+                deleted = delete_entry(mid)
+                widget_log({"event": "popup.delete.click", "id": mid, "added": deleted})
+            except Exception as e:  # noqa: BLE001
+                widget_log({"event": "popup.delete.failed", "id": mid, "error": repr(e)})
+            self.refresh_list()
+
+        try:
+            self.panel = ListPanel(tk, self.frame, on_delete)
+            widget_log({"event": "popup.list.init", "limit": LIST_LIMIT})
+        except Exception as e:  # noqa: BLE001
+            self.panel = None
+            widget_log({"event": "popup.list.init_failed", "error": repr(e), "fallback": "input_only"})
+
+        input_row = tk.Frame(self.frame, bg=BG)
+        input_row.pack(fill="x", pady=(2, 0))
+        tk.Label(input_row, text=" 插话 ", bg=ACCENT, fg="#111827",
+                 font=(FONT, 10, "bold")).pack(side="left", padx=(12, 8), pady=14)
+        self.entry = tk.Entry(input_row, bg=BG, fg=FG, insertbackground=FG, relief="flat", bd=0,
+                              highlightthickness=0, font=(FONT, 14))
+        self.entry.pack(side="left", fill="both", expand=True, pady=12)
+        pending = pending_count()
+        self.hint = tk.Label(input_row, text=f"待消费 {pending} 条 · Enter 发送 · Esc 取消",
+                             bg=BG, fg=MUTED, font=(FONT, 9), justify="right")
+        self.hint.pack(side="right", padx=(6, 12))
+
+        self.entry.bind("<Return>", self.on_return)
+        self.entry.bind("<KP_Enter>", self.on_return)
+        self.root.bind("<Escape>", self.on_escape)
+        self.root.protocol("WM_DELETE_WINDOW", self.on_escape)
+
+        self.refresh_list()
+        self.place()
+        widget_log({"event": "popup.start" if not resident else "popup.ui.init",
+                    "pid": os.getpid(), "pending": pending,
+                    "rows": len(self.panel.rows) if self.panel is not None else 0})
+
+    def refresh_list(self) -> None:
+        if self.panel is None:
+            return
+        try:
+            self.panel.refresh()
+            self.hint.config(text=f"待消费 {pending_count()} 条 · Enter 发送 · Esc 取消")
+        except Exception as e:  # noqa: BLE001
+            widget_log({"event": "popup.list.refresh_failed", "error": repr(e)})
+
+    def place(self) -> None:
+        self.root.update_idletasks()
+        sw = self.root.winfo_screenwidth()
+        sh = self.root.winfo_screenheight()
+        h = WINDOW_H if self.panel is not None else INPUT_H
+        x = max(0, (sw - WINDOW_W) // 2)
+        y = max(0, int(sh * 0.64) - (h - INPUT_H))
+        self.root.geometry(f"{WINDOW_W}x{h}+{x}+{y}")
+
+    def force_focus(self) -> None:
+        try:
+            self.root.lift()
+            self.root.attributes("-topmost", True)
+            self.root.focus_force()
+            self.entry.focus_set()
+            hwnd_top = user32.GetParent(self.root.winfo_id()) or self.root.winfo_id()
+            user32.SetForegroundWindow(hwnd_top)
+            user32.SetFocus(self.entry.winfo_id())
+        except Exception:
+            pass
+
+    def _noactivate(self, enable: bool) -> None:
+        """Toggle WS_EX_NOACTIVATE so daemon startup never steals focus, but show() can."""
+        if not IS_WINDOWS:
+            return
+        try:
+            hwnd = user32.GetParent(self.root.winfo_id()) or self.root.winfo_id()
+            style = user32.GetWindowLongW(hwnd, -20)  # GWL_EXSTYLE
+            flag = 0x08000000
+            user32.SetWindowLongW(hwnd, -20, style | flag if enable else style & ~flag)
+        except Exception:
+            pass
+
+    def show(self, reason: str = "hotkey") -> None:
+        """Display the pre-built panel and focus the input box (called on Tk thread)."""
+        try:
+            self._noactivate(False)
+            self.refresh_list()
+            self.place()
+            self.root.deiconify()
+            self.root.lift()
+            widget_log({"event": "popup.shown", "mode": "daemon" if self.resident else "one-shot",
+                        "reason": reason, "pid": os.getpid()})
+            self.root.after(20, self.force_focus)
+            self.root.after(120, self.force_focus)
+        except Exception as e:  # noqa: BLE001
+            widget_log({"event": "popup.show_failed", "error": repr(e)})
+
+    def hide(self, reason: str) -> None:
+        self.state["reason"] = reason
+        try:
+            self.entry.delete(0, "end")
+            self.root.withdraw()
+            self._noactivate(True)
+        except Exception:
+            pass
+        if self.resident:
+            widget_log({"event": "popup.hide", "reason": reason, "pid": os.getpid()})
+            self.refresh_list()
+
+    def close(self, reason: str, entry_id: str | None = None, rc: int = 0) -> None:
+        self.code = rc
+        self.state["reason"] = reason
+        self.state["id"] = entry_id
+        if self.resident:
+            self.hide(reason)
+        else:
+            try:
+                self.root.destroy()
+            except Exception:
+                pass
+
+    def on_return(self, _evt=None):
+        text = self.entry.get()
+        try:
+            wrote = submit(text)
+        except Exception as ex:  # noqa: BLE001
+            self.hint.config(text=f"写入失败: {type(ex).__name__}", fg=BAD)
+            widget_log({"event": "popup.add_failed", "error": repr(ex)})
+            return "break"
+        if wrote is None:  # blank input: stay open, write nothing
+            return "break"
+        self.close("submitted", wrote["id"])
+        return "break"
+
+    def on_escape(self, _evt=None):
+        widget_log({"event": "popup.cancel", "pid": os.getpid()})
+        self.close("cancelled")
+        return "break"
+
+    def run(self) -> int:
+        self.root.mainloop()
+        return self.code
+
+
 def main(platform_name: str | None = None) -> int:
     if not supported_platform(platform_name):
         sys.stderr.write(
@@ -296,7 +479,6 @@ def main(platform_name: str | None = None) -> int:
         widget_log({"event": "popup.already_running", "pid": old, "focused": focus_pid(old)})
         return 0
 
-    code = 0
     state: dict = {"reason": "error", "id": None}
     try:
         try:
@@ -310,126 +492,13 @@ def main(platform_name: str | None = None) -> int:
                         "fallback": "当前 python 没有 tkinter；请用带 tkinter 的 pythonw 运行，CLI 仍可用"})
             return 4
         try:
-            root = tk.Tk()
+            ui = PopupUI(tk, resident=False)
         except Exception as e:  # noqa: BLE001
             widget_log({"event": "popup.tk.init_failed", "error": repr(e)})
             return 4
+        state = ui.state
+        ui.show("one-shot")
 
-        root.withdraw()
-        root.overrideredirect(True)
-        root.configure(bg=BG)
-        try:
-            root.attributes("-topmost", True)
-            root.attributes("-alpha", 0.97)
-        except Exception:
-            pass
-
-        frame = tk.Frame(root, bg=BG, highlightthickness=2, highlightbackground=ACCENT, highlightcolor=ACCENT)
-        frame.pack(fill="both", expand=True)
-        panel: ListPanel | None = None
-        refresh_list = None
-
-        def on_delete(mid: str):
-            try:
-                deleted = delete_entry(mid)
-                widget_log({"event": "popup.delete.click", "id": mid, "added": deleted})
-            except Exception as e:  # noqa: BLE001
-                widget_log({"event": "popup.delete.failed", "id": mid, "error": repr(e)})
-            if refresh_list is not None:
-                refresh_list()
-
-        try:
-            panel = ListPanel(tk, frame, on_delete)
-            widget_log({"event": "popup.list.init", "limit": LIST_LIMIT})
-        except Exception as e:  # noqa: BLE001
-            panel = None
-            widget_log({"event": "popup.list.init_failed", "error": repr(e), "fallback": "input_only"})
-
-        input_row = tk.Frame(frame, bg=BG)
-        input_row.pack(fill="x", pady=(2, 0))
-        tk.Label(input_row, text=" 插话 ", bg=ACCENT, fg="#111827",
-                 font=(FONT, 10, "bold")).pack(side="left", padx=(12, 8), pady=14)
-        entry = tk.Entry(input_row, bg=BG, fg=FG, insertbackground=FG, relief="flat", bd=0,
-                         highlightthickness=0, font=(FONT, 14))
-        entry.pack(side="left", fill="both", expand=True, pady=12)
-        pending = pending_count()
-        hint = tk.Label(input_row, text=f"待消费 {pending} 条 · Enter 发送 · Esc 取消", bg=BG, fg=MUTED,
-                        font=(FONT, 9), justify="right")
-        hint.pack(side="right", padx=(6, 12))
-
-        def _refresh_list():
-            if panel is None:
-                return
-            try:
-                panel.refresh()
-                hint.config(text=f"待消费 {pending_count()} 条 · Enter 发送 · Esc 取消")
-            except Exception as e:  # noqa: BLE001
-                widget_log({"event": "popup.list.refresh_failed", "error": repr(e)})
-
-        refresh_list = _refresh_list
-
-        def place():
-            root.update_idletasks()
-            sw = root.winfo_screenwidth()
-            sh = root.winfo_screenheight()
-            h = WINDOW_H if panel is not None else INPUT_H
-            x = max(0, (sw - WINDOW_W) // 2)
-            y = max(0, int(sh * 0.64) - (h - INPUT_H))
-            root.geometry(f"{WINDOW_W}x{h}+{x}+{y}")
-
-        def force_focus():
-            try:
-                root.lift()
-                root.attributes("-topmost", True)
-                root.focus_force()
-                entry.focus_set()
-                hwnd_top = user32.GetParent(root.winfo_id()) or root.winfo_id()
-                user32.SetForegroundWindow(hwnd_top)
-                user32.SetFocus(entry.winfo_id())
-            except Exception:
-                pass
-
-        def close(reason: str, entry_id: str | None = None, rc: int = 0):
-            nonlocal code
-            code = rc
-            state["reason"] = reason
-            state["id"] = entry_id
-            try:
-                root.destroy()
-            except Exception:
-                pass
-
-        def on_return(_evt=None):
-            text = entry.get()
-            try:
-                wrote = submit(text)
-            except Exception as ex:  # noqa: BLE001
-                hint.config(text=f"写入失败: {type(ex).__name__}", fg=BAD)
-                widget_log({"event": "popup.add_failed", "error": repr(ex)})
-                return "break"
-            if wrote is None:  # blank input: stay open, write nothing
-                return "break"
-            close("submitted", wrote["id"])
-            return "break"
-
-        def on_escape(_evt=None):
-            widget_log({"event": "popup.cancel", "pid": os.getpid()})
-            close("cancelled")
-            return "break"
-
-        entry.bind("<Return>", on_return)
-        entry.bind("<KP_Enter>", on_return)
-        root.bind("<Escape>", on_escape)
-        root.protocol("WM_DELETE_WINDOW", on_escape)
-
-        refresh_list()
-        place()
-        widget_log({"event": "popup.start", "pid": os.getpid(), "pending": pending,
-                    "rows": len(panel.rows) if panel is not None else 0})
-        root.deiconify()
-        root.lift()
-        root.after(20, force_focus)
-        root.after(120, force_focus)
         probe = os.environ.get("INTERJECT_POPUP_TEST_ENTER")  # test seam: simulate typing + Enter
         del_probe = os.environ.get("INTERJECT_POPUP_TEST_DELETE")  # test seam: click `×` on one id
         if probe or del_probe:
@@ -438,31 +507,31 @@ def main(platform_name: str | None = None) -> int:
                     {"id": r["view"]["id"], "display": r["label"].cget("text"),
                      "font": str(r["label"].cget("font")), "fg": r["label"].cget("fg"),
                      "status": r["view"]["status"], "struck": r["view"]["struck"]}
-                    for r in panel.rows
+                    for r in ui.panel.rows
                 ]
                 widget_log({"event": "popup.list.render", "count": len(rows), "rows": rows})
 
             def _probe():
-                if panel is not None:
+                if ui.panel is not None:
                     _render_rows()
-                if del_probe and panel is not None:
-                    for r in panel.rows:
+                if del_probe and ui.panel is not None:
+                    for r in ui.panel.rows:
                         if r["view"]["id"] == del_probe:
                             r["delete"].invoke()
                             _render_rows()
                             break
                 if probe:
-                    entry.insert(0, probe)
-                    entry.event_generate("<Return>")
+                    ui.entry.insert(0, probe)
+                    ui.entry.event_generate("<Return>")
                 else:
-                    root.after(100, lambda: close("cancelled"))
-            root.after(250, _probe)
-        root.mainloop()
+                    ui.root.after(100, lambda: ui.close("cancelled"))
+            ui.root.after(250, _probe)
+        code = ui.run()
         return code
     finally:
         core.clear_pid(core.WIDGET_PID, os.getpid())
         core.release_popup_mutex(handle)
-        rec = {"event": "popup.exit", "reason": state["reason"], "pid": os.getpid(), "code": code}
+        rec = {"event": "popup.exit", "reason": state["reason"], "pid": os.getpid(), "code": 0}
         if state["id"]:
             rec["id"] = state["id"]
         widget_log(rec)

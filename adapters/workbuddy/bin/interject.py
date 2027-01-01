@@ -2,12 +2,13 @@
 """interject - CLI for the interrupt skill.
 
 Usage:
-  interject add "文本"     写入一条插话（也可以 echo 文本 | interject add）
-  interject popup          打开一次性插话窗口（仅 Windows；无参数时默认走这条）
-  interject stop           关掉当前开着的插话窗口（幂等）
-  interject list           列出收件箱与待消费状态
-  interject clear          清空所有待消费插话（历史保留为已作废）
-  interject status         待消费数、热键配置、弹窗进程、events.log 尾部
+  interject add "文本"        写入一条插话（也可以 echo 文本 | interject add）
+  interject popup             打开一次性插话窗口（仅 Windows；daemon 待命时不重复弹窗）
+  interject stop              关掉当前开着的一次性插话窗口（幂等）
+  interject daemon start|stop|status   管理随 WorkBuddy 启动的驻留热键守护
+  interject list              列出收件箱与待消费状态
+  interject clear             清空所有待消费插话（历史保留为已作废）
+  interject status            待消费数、热键配置、daemon 与弹窗进程、events.log 尾部
 """
 from __future__ import annotations
 
@@ -100,7 +101,10 @@ def cmd_popup(_args: list[str], platform_name: str | None = None) -> int:
         _out("interject popup 仅支持 Windows；其他平台请用: interject add \"要插话的内容\"")
         return 3
     if core.popup_running():
-        _out("插话窗口已经打开（不会重复启动）")
+        if core.daemon_running():
+            _out("热键守护已待命，弹窗已预热（不会重复弹窗；按 Ctrl+Alt+I 唤出）")
+        else:
+            _out("插话窗口已经打开（不会重复启动）")
         return 0
     try:
         p = launch_popup()
@@ -110,6 +114,42 @@ def cmd_popup(_args: list[str], platform_name: str | None = None) -> int:
     core.log_event({"event": "cli.popup", "pid": p.pid})
     _out(f"已打开插话窗口 pid={p.pid}（回车发送后窗口自行退出）")
     return 0
+
+
+def cmd_daemon(args: list[str], platform_name: str | None = None) -> int:
+    """Manage the resident WorkBuddy-scoped hotkey daemon."""
+    sub = (args[0] if args else "status").lower()
+    plat = platform_name or sys.platform
+    if sub == "status":
+        pid = core.live_pid(core.DAEMON_PID)
+        running = core.daemon_running()
+        cfg = core.load_config()
+        _out(f"热键守护: {'运行中' if running else '未运行'}" + (f" pid={pid}" if pid else ""))
+        _out(f"热键: {cfg['hotkey']}（仅 WorkBuddy 前台生效）")
+        return 0
+    if sub == "stop":
+        killed = core.stop_daemon()
+        _out("已停止热键守护 pid=" + ", ".join(str(x) for x in killed) if killed else "热键守护未运行")
+        return 0
+    if sub == "start":
+        if not plat.startswith("win"):
+            _out("热键守护仅支持 Windows；其他平台请用 interject add \"...\"")
+            return 3
+        if core.daemon_running():
+            _out(f"热键守护已待命 pid={core.live_pid(core.DAEMON_PID)}")
+            return 0
+        launcher = Path(__file__).resolve().with_name("start_hotkey_daemon.py")
+        if not launcher.is_file():
+            _out(f"缺少 {launcher}（请重跑 install.py）")
+            return 1
+        r = subprocess.run([sys.executable, str(launcher)], capture_output=True, timeout=10)
+        if r.returncode != 0 or not core.daemon_running():
+            _out("热键守护启动失败，可查看 widget.log；CLI 仍可用")
+            return 1
+        _out(f"热键守护已待命 pid={core.live_pid(core.DAEMON_PID)}")
+        return 0
+    _out("用法: interject daemon start|stop|status")
+    return 2
 
 
 def cmd_stop(_args: list[str]) -> int:
@@ -182,9 +222,12 @@ def cmd_status(_args: list[str]) -> int:
             _out(f"  会话 {sid}: 已消费 {len(rec.get('consumed', []))} 条，未消费 {len(mine)} 条")
     running = core.popup_running()
     pid = core.live_pid(core.WIDGET_PID)
-    _out(f"热键: {cfg['hotkey']}（开始菜单快捷方式属性，改 config.json 后重跑 install.py）")
+    daemon = core.daemon_running()
+    dpid = core.live_pid(core.DAEMON_PID)
+    _out(f"热键: {cfg['hotkey']}（仅 WorkBuddy 前台生效，改 config.json 后重跑 install.py 或重启会话）")
+    _out(f"热键守护: {'运行中' if daemon else '未运行'}" + (f" pid={dpid}" if dpid else ""))
     if running:
-        _out(f"插话窗口: 运行中 pid={pid or '未知'}")
+        _out(f"插话窗口: 已预热/运行中 pid={pid or '未知'}")
     else:
         _out("插话窗口: 未运行（interject popup 或按热键打开）")
     wtail = _tail_widget_log(3)
@@ -212,12 +255,13 @@ def pref(sid: str, st: dict, inbox: list[dict]) -> list[dict]:
 
 USAGE = """interject - 给正在运行的 WorkBuddy agent 插话
 
-  interject add "文本"   写入一条插话
-  interject popup        打开一次性插话窗口（仅 Windows；无参数时默认走这条）
-  interject stop         关掉当前开着的插话窗口
-  interject list         列出收件箱与状态
-  interject clear        清空待消费插话
-  interject status       待消费数 / 热键 / 弹窗进程 / events.log 尾部
+  interject add "文本"          写入一条插话
+  interject popup               打开一次性插话窗口（仅 Windows；无参数时默认走这条）
+  interject stop                关掉当前开着的一次性插话窗口
+  interject daemon start|stop|status   管理驻留热键守护
+  interject list                列出收件箱与状态
+  interject clear               清空待消费插话
+  interject status              待消费数 / 热键 / 守护与弹窗进程 / events.log 尾部
 """
 
 
@@ -235,6 +279,8 @@ def main(argv: list[str]) -> int:
         return cmd_popup(rest)
     if cmd == "stop":
         return cmd_stop(rest)
+    if cmd == "daemon":
+        return cmd_daemon(rest)
     if cmd == "list":
         return cmd_list(rest)
     if cmd == "clear":

@@ -23,8 +23,11 @@ STATE = "cursor.json"
 CONFIG = "config.json"
 EVENTS = "events.log"
 WIDGET_PID = "widget.pid"
+DAEMON_PID = "daemon.pid"
 POPUP_MARKER = "hotkey_popup.pyw"
+DAEMON_MARKER = "hotkey_daemon.pyw"
 POPUP_MUTEX_PREFIX = "Local\\interject_popup_"
+DAEMON_MUTEX_PREFIX = "Local\\interject_daemon_"
 MAX_INBOX = 1000
 MAX_EVENT_BYTES = 512 * 1024
 MAX_KEEP_IDS = 800
@@ -347,7 +350,12 @@ def mark_consumed(st: dict, sid: str, ids: list[str]) -> None:
 
 
 def void_pending(sid: str | None = None) -> list[str]:
-    """Void entries claimable by `sid` (or the active session). Returns voided ids."""
+    """Explicit-clear only: void entries claimable by `sid` (or the active session).
+
+    Ordinary UserPromptSubmit prompts never call this; pending interjections survive
+    normal conversation messages and are delivered at the next hook boundary.
+    Returns voided ids.
+    """
     with FileLock(lock_path(), timeout=1.0) as lk:
         st = load_state()
         inbox = load_inbox()
@@ -575,15 +583,17 @@ def stop_popup() -> list[int]:
 
     Idempotent: returns the pids that were terminated, empty when nothing was running.
     The pid-file entry is only trusted when that pid is still a python process; the
-    command-line scan only matches this app dir's hotkey_popup.pyw.
+    command-line scan only matches this app dir's hotkey_popup.pyw. The resident
+    daemon is left alone (use stop_daemon for it).
     """
     targets: list[int] = []
     pid = live_pid(WIDGET_PID)
-    if pid and (os.name != "nt" or Path(process_image(pid)).name.lower().startswith("python")):
+    daemon_pid = live_pid(DAEMON_PID)
+    if pid and pid != daemon_pid and (os.name != "nt" or Path(process_image(pid)).name.lower().startswith("python")):
         targets.append(pid)
     marker = str(popup_script_path()).replace("\\", "/")
     for p in find_pids(marker):
-        if p not in targets and p != os.getpid():
+        if p not in targets and p != os.getpid() and p != daemon_pid:
             targets.append(p)
     killed = [p for p in targets if kill_pid(p)]
     if not live_pid(WIDGET_PID):
@@ -591,19 +601,68 @@ def stop_popup() -> list[int]:
     return killed
 
 
-# ----------------------------------------------------------------- popup single instance
+# ----------------------------------------------------------------- hotkey daemon
+
+MOD_ALT = 0x0001
+MOD_CONTROL = 0x0002
+MOD_SHIFT = 0x0004
+
+
+def parse_hotkey(spec: str) -> tuple[int, int]:
+    """'ctrl+alt+i' -> (Win32 MOD_* bitmask, VK_* code). Pure."""
+    parts = [p.strip().lower() for p in (spec or "").replace(" ", "").split("+") if p.strip()]
+    mods = 0
+    key = ""
+    for p in parts:
+        if p in ("ctrl", "control"):
+            mods |= MOD_CONTROL
+        elif p == "alt":
+            mods |= MOD_ALT
+        elif p == "shift":
+            mods |= MOD_SHIFT
+        elif len(p) == 1 and p.isascii() and p.isalnum():
+            key = p.upper()
+        elif len(p) >= 2 and p[0] == "f" and p[1:].isdigit() and 1 <= int(p[1:]) <= 12:
+            key = p.upper()
+        else:
+            raise ValueError(f"不支持的热键片段: {p!r}")
+    if not key:
+        raise ValueError(f"热键 {spec!r} 缺少主键")
+    if not (mods & (MOD_CONTROL | MOD_ALT)):
+        raise ValueError(f"热键 {spec!r} 至少需要 CTRL 或 ALT")
+    if len(key) == 1 and key.isalpha():
+        vk = ord(key)
+    elif len(key) == 1 and key.isdigit():
+        vk = ord(key)
+    else:
+        vk = 0x70 + int(key[1:]) - 1
+    return mods, vk
+
+
+def daemon_script_path() -> Path:
+    return app_dir() / "widget" / DAEMON_MARKER
+
+
+def _mutex_name(prefix: str) -> str:
+    import hashlib
+    tag = hashlib.sha1(str(data_dir()).lower().encode("utf-8")).hexdigest()[:12]
+    return prefix + tag
+
 
 def popup_mutex_name() -> str:
     """Named Win32 mutex shared by the popup and the CLI, scoped to the data dir."""
-    import hashlib
-    tag = hashlib.sha1(str(data_dir()).lower().encode("utf-8")).hexdigest()[:12]
-    return POPUP_MUTEX_PREFIX + tag
+    return _mutex_name(POPUP_MUTEX_PREFIX)
 
 
-def acquire_popup_mutex() -> int | None:
-    """Hold the single-instance mutex for this process' lifetime.
+def daemon_mutex_name() -> str:
+    """Named Win32 mutex held by the resident hotkey daemon for its whole lifetime."""
+    return _mutex_name(DAEMON_MUTEX_PREFIX)
 
-    Returns the handle, or None when another popup already holds it. On non-Windows
+
+def _acquire_mutex(name: str) -> int | None:
+    """Hold a named Win32 mutex for this process' lifetime.
+
+    Returns the handle, or None when another process already holds it. On non-Windows
     there is no popup, so 0 is returned (caller never closes it).
     """
     if os.name != "nt":
@@ -612,7 +671,7 @@ def acquire_popup_mutex() -> int | None:
         import ctypes
         k = ctypes.WinDLL("kernel32", use_last_error=True)
         ctypes.set_last_error(0)
-        h = k.CreateMutexW(None, False, popup_mutex_name())
+        h = k.CreateMutexW(None, False, name)
         err = ctypes.get_last_error()
         if not h:
             return 0
@@ -624,7 +683,7 @@ def acquire_popup_mutex() -> int | None:
         return 0
 
 
-def release_popup_mutex(handle: int | None) -> None:
+def _release_mutex(handle: int | None) -> None:
     if os.name != "nt" or not handle:
         return
     try:
@@ -634,19 +693,60 @@ def release_popup_mutex(handle: int | None) -> None:
         pass
 
 
-def popup_running() -> bool:
-    """True when a popup process currently holds the single-instance mutex."""
+def _mutex_held(name: str, pid_file: str) -> bool:
     if os.name != "nt":
         return False
     try:
         import ctypes
         k = ctypes.WinDLL("kernel32", use_last_error=True)
         ctypes.set_last_error(0)
-        h = k.CreateMutexW(None, False, popup_mutex_name())
+        h = k.CreateMutexW(None, False, name)
         err = ctypes.get_last_error()
         if not h:
-            return bool(live_pid(WIDGET_PID))
+            return bool(live_pid(pid_file))
         k.CloseHandle(h)
         return err == 183
     except Exception:
-        return bool(live_pid(WIDGET_PID))
+        return bool(live_pid(pid_file))
+
+
+def acquire_popup_mutex() -> int | None:
+    return _acquire_mutex(popup_mutex_name())
+
+
+def release_popup_mutex(handle: int | None) -> None:
+    _release_mutex(handle)
+
+
+def acquire_daemon_mutex() -> int | None:
+    return _acquire_mutex(daemon_mutex_name())
+
+
+def release_daemon_mutex(handle: int | None) -> None:
+    _release_mutex(handle)
+
+
+def popup_running() -> bool:
+    """True when a popup or the resident daemon holds the single-instance mutex."""
+    return _mutex_held(popup_mutex_name(), WIDGET_PID)
+
+
+def daemon_running() -> bool:
+    """True when a live hotkey daemon holds the daemon mutex."""
+    return _mutex_held(daemon_mutex_name(), DAEMON_PID)
+
+
+def stop_daemon() -> list[int]:
+    """Terminate the resident hotkey daemon (pid file first, then command-line match)."""
+    targets: list[int] = []
+    pid = live_pid(DAEMON_PID)
+    if pid and (os.name != "nt" or Path(process_image(pid)).name.lower().startswith("python")):
+        targets.append(pid)
+    marker = str(daemon_script_path()).replace("\\", "/")
+    for p in find_pids(marker):
+        if p not in targets and p != os.getpid():
+            targets.append(p)
+    killed = [p for p in targets if kill_pid(p)]
+    if not live_pid(DAEMON_PID):
+        clear_pid(DAEMON_PID)
+    return killed

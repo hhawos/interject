@@ -4,24 +4,23 @@
     python install.py [--hotkey ctrl+alt+j]
 
 Idempotent. What it does:
-  1. copies the runtime (core.py, hook, CLI, and on Windows the one-shot popup)
-     to ~/.workbuddy/interrupt/app/ and creates the data files there
+  1. copies the runtime (core.py, hook, CLI, and on Windows the popup + hotkey
+     daemon) to ~/.workbuddy/interrupt/app/ and creates the data files there
   2. copies skills/interrupt/SKILL.md to ~/.workbuddy/skills/interrupt/
-  3. merges 4 hook entries (PreToolUse / PostToolUse / Stop / UserPromptSubmit)
-     into ~/.workbuddy/settings.json, keeping every other key untouched.
-     Backs the file up to settings.json.bak-interrupt-<timestamp> first and
-     rolls back if the write or the JSON re-parse fails.
-  4. on Windows only: renders interject.cmd and start_widget.vbs, and creates a
-     Start Menu shortcut (Interject 插话.lnk) whose own Hotkey property is the
-     global hotkey. Explorer registers that hotkey, so no process has to stay
-     resident. Every press starts the popup once; it writes the interjection and
-     exits.
-  5. removes leftovers of the old resident design: Startup\\Interrupt Hotkey.vbs,
-     a scheduled task named InterjectWidget, and a running popup process.
+  3. merges 5 hook entries (PreToolUse / PostToolUse / Stop / UserPromptSubmit /
+     SessionStart) into ~/.workbuddy/settings.json, keeping every other key
+     untouched. Backs the file up to settings.json.bak-interrupt-<timestamp>
+     first and rolls back if the write or the JSON re-parse fails.
+  4. on Windows only: renders interject.cmd and start_widget.vbs, and removes
+     the old Start Menu hotkey shortcut (Interject 插话.lnk) so Ctrl+Alt+I has
+     no Explorer conflict with the daemon's RegisterHotKey.
+  5. removes leftovers of old designs: Startup\\Interrupt Hotkey.vbs, a
+     scheduled task named InterjectWidget, and a running one-shot popup.
 
-There is no autostart and no resident process. --autostart / --no-autostart are
-still accepted for old scripts, they only print a deprecation note and run the
-same cleanup.
+The hotkey is listened to by a lightweight resident pythonw daemon started from
+the SessionStart hook (WorkBuddy foreground only, pre-warmed popup). No OS
+autostart, no background task shown in WorkBuddy's sidebar. --autostart /
+--no-autostart are accepted for old scripts as a deprecation note.
 
 Platform notes:
   * Hooks and the CLI work on Windows (Git Bash), macOS and Linux as long as
@@ -38,22 +37,22 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import re
 import shutil
 import subprocess
 import sys
-import tempfile
 from datetime import datetime
 from pathlib import Path
 
-MARKER = "interject_hook.py"  # every hook command we write contains this
-HOOK_EVENTS = ("PreToolUse", "PostToolUse", "Stop", "UserPromptSubmit")
+MARKER = "interject_hook.py"  # our 4 turn-boundary hook commands contain this
+DAEMON_MARKER = "start_hotkey_daemon.py"  # our SessionStart hook command
+HOOK_EVENTS = ("PreToolUse", "PostToolUse", "Stop", "UserPromptSubmit", "SessionStart")
 HOOK_TIMEOUT_S = 10
+SESSION_HOOK_TIMEOUT_S = 5
 DEFAULT_HOTKEY = "ctrl+alt+i"
 SHORTCUT_NAME = "Interject 插话.lnk"
 LEGACY_TASK_NAME = "InterjectWidget"
 CREATE_NO_WINDOW = 0x08000000
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import core as _core  # noqa: E402
@@ -194,17 +193,13 @@ def widget_available(platform_name: str, tk_python: str | None) -> bool:
     return platform_name.startswith("win") and bool(tk_python)
 
 
-# ------------------------------------------------------------------ shortcut + hotkey
+# ------------------------------------------------------------------ hotkey
 
 def build_shortcut_hotkey(spec: str) -> str:
-    """'ctrl+alt+i' -> 'CTRL+ALT+I'. Pure. Raises ValueError when a .lnk cannot hold it.
-
-    The shell only accepts CTRL or ALT (plus optional SHIFT) and one main key:
-    a letter, a digit or F1-F12.
-    """
+    """'ctrl+alt+i' -> 'CTRL+ALT+I'. Pure; validates a hotkey spec for config.json."""
+    _mods, vk = _core.parse_hotkey(spec)
     parts = [p.strip().lower() for p in (spec or "").replace(" ", "").split("+") if p.strip()]
     mods: list[str] = []
-    key = ""
     for p in parts:
         if p in ("ctrl", "control"):
             name = "CTRL"
@@ -212,76 +207,19 @@ def build_shortcut_hotkey(spec: str) -> str:
             name = "ALT"
         elif p == "shift":
             name = "SHIFT"
-        elif len(p) == 1 and p.isascii() and p.isalnum():
-            key = p.upper()
-            continue
-        elif re.fullmatch(r"f([1-9]|1[0-2])", p):
-            key = p.upper()
-            continue
         else:
-            raise ValueError(f"快捷方式热键不支持: {p!r}（支持 CTRL / ALT / SHIFT + 字母 / 数字 / F1-F12）")
+            continue
         if name not in mods:
             mods.append(name)
-    if not key:
-        raise ValueError(f"热键 {spec!r} 缺少主键（字母 / 数字 / F1-F12）")
-    if not ({"CTRL", "ALT"} & set(mods)):
-        raise ValueError(f"热键 {spec!r} 至少需要 CTRL 或 ALT 之一（Windows 快捷方式热键的限制）")
+    key = chr(vk) if vk < 0x70 else f"F{vk - 0x70 + 1}"
     ordered = [m for m in ("CTRL", "ALT", "SHIFT") if m in mods]
     return "+".join(ordered + [key])
-
-
-def programs_shortcut_spec(wscript_exe: str, vbs: Path, app: Path, hotkey: str) -> dict:
-    """Pure: the properties written into the Start Menu .lnk."""
-    return {
-        "TargetPath": wscript_exe,
-        "Arguments": f'"{vbs}"',
-        "WorkingDirectory": str(app),
-        "WindowStyle": 7,  # start minimized; wscript itself shows nothing
-        "Hotkey": hotkey,  # already normalized, e.g. CTRL+ALT+I
-        "Description": "Interject 插话：打开一次性输入框，回车写入并退出",
-    }
 
 
 def _system32(name: str) -> str:
     root = os.environ.get("SystemRoot") or r"C:\Windows"
     p = Path(root) / "System32" / name
     return str(p) if p.is_file() else name
-
-
-def _vbs_str(s) -> str:
-    return '"' + str(s).replace('"', '""') + '"'
-
-
-def create_shortcut(lnk: Path, spec: dict) -> Path:
-    """Write one .lnk through WScript.Shell (a throw-away VBS run by cscript)."""
-    lines = [
-        'Set sh = CreateObject("WScript.Shell")',
-        f"Set lnk = sh.CreateShortcut({_vbs_str(lnk)})",
-        f"lnk.TargetPath = {_vbs_str(spec['TargetPath'])}",
-        f"lnk.Arguments = {_vbs_str(spec['Arguments'])}",
-        f"lnk.WorkingDirectory = {_vbs_str(spec['WorkingDirectory'])}",
-        f"lnk.WindowStyle = {int(spec['WindowStyle'])}",
-        f"lnk.Description = {_vbs_str(spec.get('Description', ''))}",
-        f"lnk.Hotkey = {_vbs_str(spec['Hotkey'])}",
-        "lnk.Save",
-    ]
-    lnk.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix="interject-shortcut-", suffix=".vbs")
-    os.close(fd)
-    tmp_path = Path(tmp)
-    try:
-        tmp_path.write_text("\r\n".join(lines) + "\r\n", encoding="utf-16")
-        r = subprocess.run([_system32("cscript.exe"), "//nologo", str(tmp_path)],
-                           capture_output=True, timeout=30, creationflags=CREATE_NO_WINDOW)
-        if r.returncode != 0 or not lnk.exists():
-            out = (r.stdout + r.stderr).decode("mbcs", errors="replace").strip()
-            raise RuntimeError(f"创建快捷方式失败 rc={r.returncode}: {out or '未知错误'}")
-    finally:
-        try:
-            tmp_path.unlink()
-        except OSError:
-            pass
-    return lnk
 
 
 def save_hotkey(spec: str) -> None:
@@ -298,7 +236,7 @@ def save_hotkey(spec: str) -> None:
 
 
 def resolve_hotkey(arg: str | None) -> str:
-    """Normalized shortcut hotkey: --hotkey wins, else config.json, else Ctrl+Alt+I."""
+    """Normalized hotkey: --hotkey wins, else config.json, else Ctrl+Alt+I."""
     if arg:
         return build_shortcut_hotkey(arg)
     try:
@@ -307,15 +245,16 @@ def resolve_hotkey(arg: str | None) -> str:
         return build_shortcut_hotkey(DEFAULT_HOTKEY)
 
 
-def install_shortcut(hotkey: str, info: dict) -> dict:
-    """Windows only: Start Menu shortcut whose Hotkey property is the global hotkey."""
-    if not is_windows():
-        return {"path": None, "hotkey": hotkey, "note": "跳过：仅 Windows 有开始菜单快捷方式热键"}
-    app = app_dir()
-    vbs = app / "widget" / "start_widget.vbs"
-    spec = programs_shortcut_spec(_system32("wscript.exe"), vbs, app, hotkey)
-    lnk = create_shortcut(shortcut_path(), spec)
-    return {"path": str(lnk), "hotkey": hotkey, "note": None}
+def remove_hotkey_shortcut() -> str:
+    """Delete the old Start Menu .lnk so Explorer does not own Ctrl+Alt+I."""
+    p = shortcut_path()
+    if not p.exists():
+        return "旧开始菜单热键快捷方式: 无"
+    try:
+        p.unlink()
+        return f"旧开始菜单热键快捷方式: 已删除 {p}"
+    except OSError as e:
+        return f"旧开始菜单热键快捷方式: 删除失败 {e}"
 
 
 # ------------------------------------------------------------------ legacy cleanup
@@ -366,7 +305,8 @@ def stop_legacy_widget() -> str:
 
 
 def cleanup_legacy() -> list[str]:
-    return [remove_legacy_startup(), remove_legacy_task(), stop_legacy_widget()]
+    return [remove_legacy_startup(), remove_legacy_task(), stop_legacy_widget(),
+            remove_hotkey_shortcut()]
 
 
 # ------------------------------------------------------------------ hook command
@@ -381,15 +321,24 @@ def _posix_path(p) -> str:
 
 
 def build_hook_command(python_exe, hook_script) -> str:
-    """Pure function: the Git Bash command WorkBuddy runs for every hook event.
+    """Pure function: the Git Bash command WorkBuddy runs for every turn-boundary hook.
 
     Both paths are single-quoted, so spaces (e.g. in Windows user profiles) and
     apostrophes survive. Always ends with `exit 0` so a broken hook can never
     block tools.
     """
+    return _shell_python_cmd(python_exe, hook_script)
+
+
+def build_session_start_command(python_exe, launcher_script) -> str:
+    """Pure function: the Git Bash command WorkBuddy runs on SessionStart."""
+    return _shell_python_cmd(python_exe, launcher_script)
+
+
+def _shell_python_cmd(python_exe, script) -> str:
     py = _shq(_posix_path(python_exe))
-    hk = _shq(_posix_path(hook_script))
-    return f'P={py}; [ -x "$P" ] || P=python; "$P" -S {hk} 2>/dev/null; exit 0'
+    sc = _shq(_posix_path(script))
+    return f'P={py}; [ -x "$P" ] || P=python; "$P" -S {sc} 2>/dev/null; exit 0'
 
 
 def build_posix_cli_wrapper(python_exe, cli_script) -> str:
@@ -400,7 +349,10 @@ def build_posix_cli_wrapper(python_exe, cli_script) -> str:
 # ------------------------------------------------------------------ settings merge
 
 def is_our_hook(h) -> bool:
-    return isinstance(h, dict) and MARKER in str(h.get("command", ""))
+    if not isinstance(h, dict):
+        return False
+    cmd = str(h.get("command", ""))
+    return MARKER in cmd or DAEMON_MARKER in cmd
 
 
 def strip_our_hooks(hooks_obj) -> tuple[dict, int]:
@@ -429,22 +381,24 @@ def strip_our_hooks(hooks_obj) -> tuple[dict, int]:
     return clean, removed
 
 
-def our_hooks(cmd: str) -> dict:
-    def entry():
-        return [{"type": "command", "command": cmd, "timeout": HOOK_TIMEOUT_S}]
+def our_hooks(cmd: str, session_cmd: str | None = None) -> dict:
+    def entry(timeout: int = HOOK_TIMEOUT_S):
+        return [{"type": "command", "command": cmd, "timeout": timeout}]
 
     return {
         "PreToolUse": [{"matcher": "*", "hooks": entry()}],
         "PostToolUse": [{"matcher": "*", "hooks": entry()}],
         "Stop": [{"hooks": entry()}],
         "UserPromptSubmit": [{"hooks": entry()}],
+        "SessionStart": [{"hooks": [{"type": "command", "command": session_cmd or cmd,
+                                     "timeout": SESSION_HOOK_TIMEOUT_S}]}],
     }
 
 
-def merged_hooks(existing_hooks, cmd: str) -> dict:
+def merged_hooks(existing_hooks, cmd: str, session_cmd: str | None = None) -> dict:
     clean, _ = strip_our_hooks(existing_hooks)
     out = dict(clean)
-    for ev, groups in our_hooks(cmd).items():
+    for ev, groups in our_hooks(cmd, session_cmd).items():
         cur = out.get(ev, [])
         if not isinstance(cur, list):
             raise RuntimeError(f"settings.json hooks.{ev} 不是数组，拒绝改写，请手动检查")
@@ -543,6 +497,8 @@ def install_runtime() -> dict:
     ]
     if widget_ok:
         files.append((r / "widget" / "hotkey_popup.pyw", app / "widget" / "hotkey_popup.pyw"))
+        files.append((r / "widget" / "hotkey_daemon.pyw", app / "widget" / "hotkey_daemon.pyw"))
+        files.append((r / "bin" / "start_hotkey_daemon.py", app / "bin" / "start_hotkey_daemon.py"))
     if (r / "README.md").is_file():
         files.append((r / "README.md", app / "README.md"))
     for src, dst in files:
@@ -591,7 +547,7 @@ def install_skill() -> str:
     return str(dst)
 
 
-def patch_settings(hook_cmd: str) -> dict:
+def patch_settings(hook_cmd: str, session_cmd: str | None = None) -> dict:
     p = settings_path()
     original_text = p.read_text(encoding="utf-8") if p.exists() else None
     try:
@@ -602,7 +558,7 @@ def patch_settings(hook_cmd: str) -> dict:
         raise RuntimeError(f"{p} 顶层不是对象，拒绝改写")
 
     existing_hooks = settings.get("hooks")
-    new_hooks = merged_hooks(existing_hooks, hook_cmd)
+    new_hooks = merged_hooks(existing_hooks, hook_cmd, session_cmd)
     if existing_hooks is not None and _canon(new_hooks) == _canon(existing_hooks):
         return {"changed": False, "backup": None}
 
@@ -620,7 +576,7 @@ def patch_settings(hook_cmd: str) -> dict:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Install the WorkBuddy interrupt adapter")
     ap.add_argument("--hotkey", default=None,
-                    help="开始菜单快捷方式的热键，如 ctrl+alt+i（默认读 config.json，否则 Ctrl+Alt+I）")
+                    help="驻留热键守护监听的组合键，如 ctrl+alt+i（默认读 config.json，否则 Ctrl+Alt+I）")
     ap.add_argument("--autostart", action="store_true",
                     help="已废弃：interject 不再常驻 / 开机自启；保留仅为兼容旧脚本")
     ap.add_argument("--no-autostart", action="store_true",
@@ -628,28 +584,31 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     notes: list[str] = []
-    shortcut: dict = {"path": None, "hotkey": None}
     try:
         if args.hotkey:
             spec = build_shortcut_hotkey(args.hotkey)
             save_hotkey(spec.lower())
+            _core.stop_daemon()  # let the next SessionStart launch with the new hotkey
         info = install_runtime()
         skill_dst = install_skill()
         cmd = build_hook_command(info["hook_python"], Path(info["hook_path"]))
-        res = patch_settings(cmd)
+        session_cmd = build_session_start_command(info["hook_python"], app_dir() / "bin" / "start_hotkey_daemon.py")
+        res = patch_settings(cmd, session_cmd)
         if args.autostart or args.no_autostart:
-            notes.append("--autostart 已废弃：不再常驻、不再开机自启；热键改由开始菜单快捷方式的属性提供")
+            notes.append("--autostart 已废弃：热键守护随 WorkBuddy SessionStart 启动，无系统自启项")
         notes.extend(cleanup_legacy())
+        hotkey = resolve_hotkey(args.hotkey)
         if not is_windows():
-            notes.append("快捷方式热键: 跳过（仅 Windows）；请用 CLI: interject add \"...\"")
+            notes.append("热键守护: 跳过（仅 Windows）；请用 CLI: interject add \"...\"")
         elif not info["widget_ok"]:
-            notes.append("快捷方式热键: 跳过（没有找到带 tkinter 的 python，弹窗不可用，CLI 仍可用）")
+            notes.append("热键守护: 跳过（没有找到带 tkinter 的 python，弹窗不可用，CLI 仍可用）")
         else:
-            hotkey = resolve_hotkey(args.hotkey)
             try:
-                shortcut = install_shortcut(hotkey, info)
+                subprocess.run([sys.executable, str(app_dir() / "bin" / "start_hotkey_daemon.py")],
+                               capture_output=True, timeout=4, creationflags=CREATE_NO_WINDOW)
+                notes.append(f"热键守护: 已待命（{hotkey}，仅 WorkBuddy 前台生效）")
             except Exception as e:  # noqa: BLE001
-                notes.append(f"快捷方式热键: 创建失败 {type(e).__name__}: {e}（可用 interject popup / interject add 代替）")
+                notes.append(f"热键守护: 本次未启动 {type(e).__name__}: {e}（下次 SessionStart 会再试）")
     except Exception as e:  # noqa: BLE001
         print(f"[install] 失败: {type(e).__name__}: {e}", file=sys.stderr)
         log_line({"event": "install.failed", "error": f"{type(e).__name__}: {e}"})
@@ -662,7 +621,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"  skill:       {skill_dst}")
     print(f"  hook python: {info['hook_python']}")
     if info["widget_ok"]:
-        print(f"  弹窗 python: {info['widget_pythonw']} (tkinter ok，一次性进程，无常驻)")
+        print(f"  弹窗 python: {info['widget_pythonw']} (tkinter ok，预热弹窗 + 轻量驻留守护)")
     else:
         print("  插话弹窗:    不可用（仅 Windows + 带 tkinter 的 python 支持），已降级为纯 CLI 模式")
     if res["changed"]:
@@ -670,25 +629,22 @@ def main(argv: list[str] | None = None) -> int:
     else:
         print(f"  settings:    {settings_path()} 里的 hooks 已是最新，未改写")
     print(f"  hook 命令:   {cmd}")
-    if shortcut.get("path"):
-        print(f"  热键:        {shortcut['hotkey']}（{shortcut['path']} 的快捷键属性）")
+    print(f"  SessionStart: {session_cmd}")
+    print(f"  热键:        {hotkey}（仅 WorkBuddy 前台生效）")
     for n in notes:
         print(f"  {n}")
     print()
     print("下一步:")
-    print("  1. 建议完全退出 WorkBuddy（托盘退出）再重新打开；新任务一定使用新 hooks")
-    if shortcut.get("path"):
-        print(f"  2. 任意界面按 {shortcut['hotkey']}（或 interject popup）弹出输入框，回车写入即退出")
-    elif info["widget_ok"]:
-        print(f"  2. 弹窗未创建，可用 CLI 或 pythonw \"{app_dir() / 'widget' / 'hotkey_popup.pyw'}\"")
+    print("  1. 建议完全退出 WorkBuddy（托盘退出）再重新打开；新会话触发 SessionStart，热键守护随即待命")
+    if info["widget_ok"]:
+        print(f"  2. WorkBuddy 前台按 {hotkey} 弹出预热输入框；也可用 interject daemon status / interject popup")
     else:
         print(f"  2. CLI: \"{info['hook_python']}\" \"{app_dir() / 'bin' / 'interject.py'}\" add \"...\"")
     print(f"  3. 状态: python \"{app_dir() / 'bin' / 'interject.py'}\" status")
     print(f"  4. 验证: 新开任务跑一个会用工具的任务，看 {data_root() / 'events.log'} 是否出现 hook.fired")
     log_line({"event": "install.ok", "version": VERSION, "changed": res["changed"], "backup": res["backup"],
               "hook_python": info["hook_python"], "widget_pythonw": info["widget_pythonw"],
-              "widget_ok": info["widget_ok"], "shortcut": shortcut.get("path"),
-              "hotkey": shortcut.get("hotkey"), "notes": notes})
+              "widget_ok": info["widget_ok"], "hotkey": hotkey, "notes": notes})
     return 0
 
 
