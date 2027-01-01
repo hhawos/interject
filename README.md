@@ -60,7 +60,7 @@ adapters/workbuddy/                      WorkBuddy 适配器（Windows / macOS /
 > **入口按时机选择**：WorkBuddy 在 agent 回合进行中（聊天期间）禁用一切斜杠命令——此时 `/breakin` 发不出去（toast「聊天期间无法使用 Breakin」），回合内唯一入口是 `Ctrl+Alt+I` 热键弹窗；空闲时才可用 `/breakin` 或 CLI。详见[入口：分宿主说明](#入口分宿主说明)。
 
 ```bash
-git clone <你的仓库地址> interject && cd interject
+git clone https://github.com/hhawos/interject.git && cd interject
 python adapters/workbuddy/install.py              # 写入 hooks + 技能 + 运行时 + （Windows）热键守护，删除旧 .lnk
 python adapters/workbuddy/install.py --hotkey ctrl+alt+j   # 可选：换热键（默认 Ctrl+Alt+I）
 ```
