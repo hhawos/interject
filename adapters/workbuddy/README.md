@@ -13,20 +13,18 @@ adapters/workbuddy/
   core.py                    收件箱、游标、事件日志、pid 与弹窗单实例互斥（hook、CLI、弹窗共用）
   hooks/interject_hook.py    单进程 hook：按 stdin 的 hook_event_name 分发
   bin/interject.py           CLI 实现（add / popup / stop / list / clear / status）
-  bin/interject_watch.py     进度 watcher：按变化 / 每秒打印插话消费进度，turn.end 自动退出
   widget/hotkey_popup.pyw    一次性弹窗（仅 Windows；tkinter + ctypes，无第三方依赖，无常驻进程）
   templates/                 interject.cmd / start_widget.vbs（仅 Windows 使用）
   tests/test_hook.py         hook、CLI、settings 合并的单元测试
   tests/test_install.py      可移植层单测：hook 命令构造、路径解析、平台降级、快捷方式热键
   tests/test_popup.py        弹窗单测：inbox 写入、空输入、pid 文件、单实例互斥、平台分支、真实进程
-  tests/test_watch.py        进度 watcher 单测：进度计算、无游标首次、turn.end 退出、上限、重复实例、自动跟随会话
 ```
 
 安装后的布局（`~/.workbuddy/interrupt/`，可用 `INTERJECT_HOME` 覆盖）：
 
 ```
 ~/.workbuddy/interrupt/
-  app/  core.py  hooks/interject_hook.py  bin/interject.py  bin/interject_watch.py  bin/interject.cmd
+  app/  core.py  hooks/interject_hook.py  bin/interject.py  bin/interject.cmd
         widget/hotkey_popup.pyw  widget/start_widget.vbs  README.md
   inbox.jsonl   插话收件箱（追加写）
   cursor.json   每会话已消费 id + 全局作废 id
@@ -34,7 +32,6 @@ adapters/workbuddy/
   events.log    hook / CLI 事件日志（hook.fired 为主）
   widget.log    弹窗日志（启动 / 写入 / 退出 / 单实例拦截）
   widget.pid    弹窗进程号（只在弹窗开着时存在）
-  watch.<session>.pid   进度 watcher 进程号（只在某个会话的 watcher 运行期间存在）
 ~/.workbuddy/skills/interrupt/SKILL.md   模型侧「插话协议」
 %APPDATA%\Microsoft\Windows\Start Menu\Programs\Interject 插话.lnk   热键快捷方式（仅 Windows）
 ```
@@ -131,25 +128,7 @@ rem Windows
 - `stop`：关掉当前开着的弹窗，幂等。
 - `list`：每条标 `PENDING` / `consumed` / `voided`，末尾给待消费合计。
 - `clear`：把所有待消费插话标为作废（历史保留）。
-- `status`：待消费数、每会话未消费数、热键配置、弹窗是否在跑（互斥量 + pid）、进度 watcher 是否在跑（`watch.*.pid` 且进程存活）、`widget.log` 尾部 3 行、`events.log` 最后 10 行。
-
-## 进度 watcher（后台任务）
-
-`bin/interject_watch.py` 把插话消费进度打成一行行文本，供 WorkBuddy 侧边栏「后台任务」面板显示：
-
-```
-python ~/.workbuddy/interrupt/app/bin/interject_watch.py [--session <id>] [--max-seconds 1800] [--interval 0.25] [--heartbeat 1.0]
-```
-
-```
-[interject] 会话 d45a51e0 | 待消费 1 | 本会话已消费 2 | 已作废 0 | 最近投递 12:21:45 id=b9146da5 「别改测试文件…」
-```
-
-- 启动后立刻打印一行；之后计数变化（inbox 新增、hook 消费、作废）时立刻打印，无变化每 `--heartbeat`（默认 1s）心跳一行。
-- 会话：`--session` 固定；缺省自动取 `events.log` 里最近一条带 `session_id` 的记录，随新事件更新。待消费 = `pending_for(sid)`，首次无游标按 hook 语义把所有未作废条目算作待消费。最近投递取该会话最近一条 `outcome ∈ {deny, inject, block}` 的 `hook.fired` 的最后一个 id，并附 inbox 里原文的前 20 字摘要。
-- 自动退出：`Stop` hook 放行回合（没有待消费插话、非子代理）时写一条 `{"event":"turn.end","session_id":…}`；watcher 轮询 `events.log`（增量 tail，支持轮转），看到关注会话的 `turn.end` 且 `ts_epoch ≥` 启动时刻就打印最后一行 `… | 回合结束，退出` 并退 0。Stop 被 block 或子代理 Stop 不写 `turn.end`。
-- 防呆：`--max-seconds` 默认 1800，到点打印 `… | 达到 1800s 上限，退出` 退 0；输出管道断开（BrokenPipe）静默退 0；同会话已有存活 watcher 时（`watch.<session>.pid` 指向存活进程），新实例打印 `[interject] already watching pid=<pid>（session=<sid>）` 后立即退 0。watcher 退出时删除自己的 pid 文件；stale pid 文件不阻塞新实例。自动跟随会话时换会话会改持新会话的 pid 文件并清掉旧的。
-- 模型侧由 `skills/interrupt/SKILL.md` 指示：技能生效时开工前第一个动作是用 Bash `run_in_background` 启动它，回合结束自己退出，下一回合再起。**它依赖模型按指示启动**：hook 无法往侧边栏 UI 塞内容；没加载该技能的会话不会自动出现进度条；每回合会短暂出现一条后台任务。
+- `status`：待消费数、每会话未消费数、热键配置、弹窗是否在跑（互斥量 + pid）、`widget.log` 尾部 3 行、`events.log` 最后 10 行。
 
 ## 对话框命令 `/interrupt`
 
@@ -175,7 +154,7 @@ python ~/.workbuddy/interrupt/app/bin/interject_watch.py [--session <id>] [--max
 | --- | --- | --- | --- |
 | `PreToolUse` | `*` | `{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"<插话全文+指令>"}}` | 前移 |
 | `PostToolUse` | `*` | `{"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":"<插话全文+指令>"}}` | 前移 |
-| `Stop` | 无 | `{"decision":"block","reason":"<插话全文+指令>"}`；放行（无待消费、非子代理）时另记一行 `turn.end` | 前移 |
+| `Stop` | 无 | `{"decision":"block","reason":"<插话全文+指令>"}` | 前移 |
 | `UserPromptSubmit` | 无 | prompt 是 `/interrupt …`（原始或技能展开形态）→ `{"decision":"block","reason":"…"}`，按子命令写收件箱 / 报状态 / 列表 / 清空；否则无输出，把当时所有待消费插话标为作废 | 仅普通 prompt 作废 |
 
 - 无插话时：无输出、退出码 0。
@@ -188,8 +167,7 @@ python ~/.workbuddy/interrupt/app/bin/interject_watch.py [--session <id>] [--max
 
 ## 数据文件
 
-- `events.log` 里每次 hook 调用一行 `hook.fired`：`hook_event`、`session_id`、`tool`、`outcome`（`deny` / `inject` / `block` / `void` / `none` / `skip_subagent` / `slash_add` / `slash_status` / `slash_list` / `slash_clear`）、`count`、`ids`（`/interrupt` 写插话时 `form` 为 `raw` 或 `skill`）。Stop 放行结束回合时另记一行 `{"event":"turn.end","session_id":…}`（进度 watcher 据此自动退出）。>512 KB 轮转为 `events.log.1`。
-- `watch.<session>.pid`：进度 watcher 运行期间存在，内容为它的 pid；退出时自行删除。
+- `events.log` 里每次 hook 调用一行 `hook.fired`：`hook_event`、`session_id`、`tool`、`outcome`（`deny` / `inject` / `block` / `void` / `none` / `skip_subagent` / `slash_add` / `slash_status` / `slash_list` / `slash_clear`）、`count`、`ids`（`/interrupt` 写插话时 `form` 为 `raw` 或 `skill`）。>512 KB 轮转为 `events.log.1`。
 - `widget.log`：弹窗事件 `popup.start`、`popup.submit`、`popup.cancel`、`popup.exit`（含 `reason`）、`popup.already_running`、`popup.tk.missing`。弹窗开着时才存在 `widget.pid`。
 - `install.log`：每次安装 / 卸载结果。
 
@@ -210,7 +188,6 @@ python ~/.workbuddy/interrupt/app/bin/interject_watch.py [--session <id>] [--max
 - `Stop` hook 只在正常完成（`stopReason=completed`）时能把回合拉回来继续；用户手动点停止（interrupted / cancelled）时引擎会丢弃 `Stop` block，这时插话留在队列里，下次该会话工具调用时注入。
 - 作废是全局的：任意会话里用户在对话框发新消息，都会作废当前所有待消费插话。
 - 子代理不消费也不接收插话（见上）。
-- 进度 watcher 依赖 agent 按 skill 指示在开工前用后台任务启动；hook 无法直接往侧边栏 UI 塞内容。未加载该技能的会话不会自动出现进度条；每个生效回合会短暂出现一条后台任务（随回合结束退出，不留常驻）。回合被用户手动点停止时没有 `turn.end`，watcher 要等自动跟随的下一会话结束或 `--max-seconds` 上限才退出。
 - hook 每次调用是一个新 python 进程：经 Git Bash 实测 8 次为 209–253 ms（中位 217 ms），空闲后第一次最高约 0.5 s，这笔开销加到每个工具调用上；不需要插话时可在 `settings.json` 里临时删掉 `hooks.PostToolUse` 降噪，或卸载。
 - Windows 上依赖 Git Bash（WorkBuddy 在该平台本来就要求它）。python 解释器路径写在 hook 命令里，升级 / 卸载 python 后要重跑 `install.py`。
 - 只在 WorkBuddy 桌面版 5.13.2（Windows）实测过；macOS / Linux 路径按 POSIX shell 实现并有单测覆盖命令拼接，但没有在真实宿主上验证。

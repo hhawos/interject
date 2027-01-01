@@ -197,40 +197,6 @@ class TestStop(HookTestBase):
         self.assertIsNone(self.hook("Stop", stop_hook_active=True))
         self.assertEqual([x["outcome"] for x in self.events() if x.get("event") == "hook.fired"], ["block", "none"])
 
-    def turn_ends(self) -> list[dict]:
-        return [e for e in self.events() if e.get("event") == "turn.end"]
-
-    def test_release_writes_turn_end(self):
-        before = time.time()
-        out = self.hook("Stop", stop_hook_active=False, last_assistant_message="done")
-        self.assertIsNone(out)
-        ends = self.turn_ends()
-        self.assertEqual(len(ends), 1)
-        self.assertEqual(ends[0]["session_id"], "sess-A")
-        self.assertGreaterEqual(ends[0]["ts_epoch"], before)
-        self.assertTrue(ends[0]["ts"])
-
-    def test_block_does_not_write_turn_end(self):
-        self.add("别收尾")
-        out = self.hook("Stop")
-        self.assertEqual(out["decision"], "block")
-        self.assertEqual(self.turn_ends(), [], "Stop 被 block 时回合没有结束，不能写 turn.end")
-        # 待消费已被 block 那次消费掉，下一次 Stop 放行才写 turn.end
-        self.assertIsNone(self.hook("Stop"))
-        self.assertEqual(len(self.turn_ends()), 1)
-
-    def test_subagent_stop_does_not_write_turn_end(self):
-        self.assertIsNone(self.hook("Stop", agent_type="general-purpose", agent_id="task-1"))
-        self.assertEqual(self.turn_ends(), [])
-        self.assertEqual(self.events()[-1]["event"], "hook.fired")
-        self.assertEqual(self.events()[-1]["outcome"], "skip_subagent")
-
-    def test_other_events_do_not_write_turn_end(self):
-        self.hook("PreToolUse", tool_name="Bash")
-        self.hook("PostToolUse", tool_name="Bash")
-        self.hook("UserPromptSubmit", prompt="普通消息")
-        self.assertEqual(self.turn_ends(), [])
-
 
 class TestUserPromptSubmit(HookTestBase):
     def test_voids_pending(self):

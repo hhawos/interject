@@ -7,8 +7,7 @@ most one JSON object on stdout. Never raises, never exits non-zero.
 Events handled:
   PreToolUse        pending interjections -> permissionDecision deny + reason
   PostToolUse       pending interjections -> additionalContext (no block)
-  Stop              pending interjections -> {"decision":"block","reason":...};
-                    when it releases the turn it also logs `turn.end` (for interject_watch)
+  Stop              pending interjections -> {"decision":"block","reason":...}
   UserPromptSubmit  `/interrupt ...` slash command -> write inbox, block prompt
                     any other prompt -> void every still-pending interjection
 """
@@ -230,10 +229,6 @@ def handle(data: dict) -> None:
 
         if not pend:
             log(event="hook.fired", hook_event=event, session_id=sid, tool=tool, outcome="none")
-            if event == "Stop":
-                # Released the end of turn (no interjection to deliver): the progress
-                # watcher for this session uses this record to exit by itself.
-                log(event="turn.end", session_id=sid)
             return
 
         ids = [m["id"] for m in pend]

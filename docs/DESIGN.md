@@ -60,12 +60,11 @@
 | 文件 | 用途 |
 | --- | --- |
 | `config.json` | `{"hotkey": "ctrl+alt+i"}`；可加 `"main_agent_types": [...]` 覆盖主会话 agent 名单 |
-| `events.log` | hook / CLI 审计日志，每行一个 JSON；`hook.fired` 为主，Stop 放行时另有 `turn.end`；超过 512 KB 轮转为 `events.log.1` |
+| `events.log` | hook / CLI 审计日志，每行一个 JSON；超过 512 KB 轮转为 `events.log.1` |
 | `widget.log` | 弹窗日志（仅 Windows）：`popup.start` / `popup.submit` / `popup.cancel` / `popup.exit` / `popup.already_running` |
 | `install.log` | 安装 / 卸载结果 |
 | `state.lock` | 跨进程互斥用的锁文件（见 §6） |
 | `widget.pid` | 弹窗进程号，只在该弹窗开着时存在；退出时由它自己删除 |
-| `watch.<session>.pid` | 进度 watcher 进程号，只在该会话的 watcher 运行期间存在；退出时由它自己删除 |
 
 ### 输入通道：没有常驻进程
 
@@ -86,22 +85,10 @@
 | --- | --- | --- | --- |
 | `PreToolUse` | `*` | `{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"<注入文本>"}}` | 前移 |
 | `PostToolUse` | `*` | `{"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":"<注入文本>"}}` | 前移 |
-| `Stop` | 无 | 有待消费：`{"decision":"block","reason":"<注入文本>"}`；无待消费（放行）：无输出，另记一行 `turn.end` | 前移 |
+| `Stop` | 无 | `{"decision":"block","reason":"<注入文本>"}` | 前移 |
 | `UserPromptSubmit` | 无 | prompt 是 `/interrupt …`（原始文本或技能展开形态）时输出 `{"decision":"block","reason":"…"}` 并写收件箱 / 报状态；否则无输出，把当时所有待投递插话写入 `voided` | 仅普通 prompt 作废 |
 
 没有待投递插话时：无输出、退出码 0（`/interrupt` 命令除外，它总会 `block`）。
-
-### 进度 watcher 与 `turn.end`
-
-`bin/interject_watch.py` 是给侧边栏「后台任务」面板看的进度流，不是常驻服务：
-
-- 输出：启动立刻一行，之后状态变化时立刻一行，无变化每 `--heartbeat`（默认 1s）一行：
-  `[interject] 会话 d45a51e0 | 待消费 1 | 本会话已消费 2 | 已作废 0 | 最近投递 12:21:45 id=b9146da5 「<前 20 字>」`。
-  待消费即 `pending_for(sid)`（首次无游标按 §2 语义全部未作废条目）；**本会话已消费** = `sessions[sid].consumed` 长度；**已作废** = `voided` 长度；**最近投递** 取该会话最近一条 `outcome ∈ {deny, inject, block}` 的 `hook.fired` 的最后一个 id 与 `ts_epoch`。
-- 会话：`--session <id>` 固定；缺省跟随 `events.log` 里最近一条带 `session_id` 的事件，随新事件更新（换会话时改持新会话的 pid 文件并清掉旧的）。
-- `turn.end`：Stop hook 在**放行**回合（主会话、无待消费、不输出 block）时往 `events.log` 追加 `{"event":"turn.end","session_id":sid,"ts":…,"ts_epoch":…}`；Stop 被 block 或子代理（`skip_subagent`）不写。watcher 增量 tail `events.log`（处理 512 KB 轮转），看到关注会话的 `turn.end` 且 `ts_epoch ≥` 启动时刻就打印最后一行 `… | 回合结束，退出` 退 0；历史 `turn.end` 被忽略，所以同一会话的下一回合新 watcher 不会误退。
-- 防呆：`--max-seconds` 默认 1800 到点退 0；输出 BrokenPipe 静默退 0；同会话已有存活 watcher（`watch.<session>.pid` 指向存活进程）时新实例打印 `already watching pid=…` 立即退 0；stale pid 文件不阻塞。
-- 局限：模型侧靠 `skills/interrupt/SKILL.md` 指示开工前用 Bash 后台任务启动 watcher；hook 无法直接往侧边栏 UI 塞内容。未加载技能的会话没有自动进度条；每个回合会短暂出现一条后台任务；用户手动点停止时引擎丢弃 Stop block 也不产生 `turn.end`，watcher 只能靠跟随下一会话或 `--max-seconds` 上限退出。
 
 ### 对话框命令 `/interrupt`（UserPromptSubmit 拦截）
 
@@ -220,7 +207,6 @@
 - **`/interrupt` 依赖 UserPromptSubmit 拦截**：它拦的是已提交的 prompt，打断不了流式生成；空闲时发 `/interrupt` 没有回合可注入，下一条普通消息会把它作废。桌面端运行中能否在输入框发送未经自动化端到端验证（hook 侧协议已在 5.13.2 包里核实并用管道实测）；若 UI 把运行中发的消息排队到回合结束才提交，应改用热键 / `interject add`。
 - **整个回合不调用工具**：插话只能等下一次边界；若用户直接发新消息则被作废。
 - **子代理**不消费、也不接收插话（见 §3 子代理隔离）。后台子代理跑的步骤不会被插话纠正；纠正发生在主会话的下一步。
-- **进度 watcher 依赖 skill 指示**：模型只在加载了 `interrupt` 技能时按 SKILL.md 用后台任务启动它；hook 不能直接操作侧边栏 UI。每回合会出现一条短命后台任务，回合被手动停止时没有 `turn.end`（见 §3「进度 watcher 与 turn.end」）。
 - **每次 hook 是一个新 python 进程**：用 `-S` 跳过 site 加速，实测经 Git Bash 约 209–253 ms（中位 217 ms），空闲后首次最高约 0.5 s。这笔开销加到每个工具调用上；不需要时可在 `settings.json` 里删掉 `hooks.PostToolUse` 或卸载。
 - **弹窗仅 Windows，且无常驻进程**：tkinter 窗口 + 一次性进程，热键由开始菜单快捷方式的 Hotkey 属性提供（Explorer 注册），不用 `RegisterHotKey`，没有守护线程。非 Windows 或没有 tkinter 时安装器降级为纯 CLI，不报错；`interject popup` 在非 Windows 明确报错并返回非 0。单开靠命名互斥量，见 §2「输入通道」。
 - **说明文档是提示，不是强制**：模型偶尔会忽略注入文本（SKILL.md 说了「立刻停」也一样）。这是概率问题，缓解手段是反复插话或给更明确的指令。

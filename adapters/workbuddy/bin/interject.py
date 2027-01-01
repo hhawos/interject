@@ -7,7 +7,7 @@ Usage:
   interject stop           关掉当前开着的插话窗口（幂等）
   interject list           列出收件箱与待消费状态
   interject clear          清空所有待消费插话（历史保留为已作废）
-  interject status         待消费数、热键配置、弹窗进程、进度 watcher、events.log 尾部
+  interject status         待消费数、热键配置、弹窗进程、events.log 尾部
 """
 from __future__ import annotations
 
@@ -183,11 +183,6 @@ def cmd_status(_args: list[str]) -> int:
         _out(f"插话窗口: 运行中 pid={pid or '未知'}")
     else:
         _out("插话窗口: 未运行（interject popup 或按热键打开）")
-    watchers = core.live_watchers()
-    if watchers:
-        _out("进度 watcher: 运行中 " + ", ".join(f"session={sid} pid={wp}" for sid, wp in watchers))
-    else:
-        _out("进度 watcher: 未运行")
     wtail = _tail_widget_log(3)
     if wtail:
         _out(f"widget.log 尾部 {len(wtail)} 行:")
@@ -218,7 +213,7 @@ USAGE = """interject - 给正在运行的 WorkBuddy agent 插话
   interject stop         关掉当前开着的插话窗口
   interject list         列出收件箱与状态
   interject clear        清空待消费插话
-  interject status       待消费数 / 热键 / 弹窗进程 / 进度 watcher / events.log 尾部
+  interject status       待消费数 / 热键 / 弹窗进程 / events.log 尾部
 """
 
 

@@ -540,7 +540,6 @@ def install_runtime() -> dict:
         (r / "core.py", app / "core.py"),
         (r / "hooks" / "interject_hook.py", app / "hooks" / "interject_hook.py"),
         (r / "bin" / "interject.py", app / "bin" / "interject.py"),
-        (r / "bin" / "interject_watch.py", app / "bin" / "interject_watch.py"),
     ]
     if widget_ok:
         files.append((r / "widget" / "hotkey_popup.pyw", app / "widget" / "hotkey_popup.pyw"))
