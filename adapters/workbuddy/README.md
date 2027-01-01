@@ -4,6 +4,19 @@
 
 实测环境：WorkBuddy 桌面版 5.13.2（Windows）。更早版本或别的平台没验证过，见文末「限制」。
 
+## 入口与时机
+
+WorkBuddy 桌面端在 agent 回合进行中（聊天期间）会禁用一切斜杠命令：此时发 `/breakin` 会弹 toast「聊天期间无法使用 Breakin」，消息不提交、`UserPromptSubmit` hook 不触发——这是 UI 层规则，hooks 绕不过。按时机选入口：
+
+| 时机 | 可用入口 |
+| --- | --- |
+| 回合进行中 | `Ctrl+Alt+I` 热键弹窗（预热守护约 30ms 弹出，插话在下一个工具边界 deny 注入）；CLI `interject add` |
+| 空闲 | 对话框 `/breakin 文本`（排队：block 不进模型，下一回合第一个工具边界送达）；CLI `interject add` |
+| 管理队列 | `/breakin list` / `/breakin clear`；`interject list` / `interject clear` |
+| 任何时机 | CLI：`interject add / popup / list / clear / status` |
+
+各入口细节见下文「对话框命令 `/breakin`」「热键守护与预热弹窗」「CLI」三节。
+
 ## 目录
 
 ```

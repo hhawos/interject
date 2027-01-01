@@ -57,6 +57,8 @@ adapters/workbuddy/                      WorkBuddy 适配器（Windows / macOS /
 
 环境：WorkBuddy 桌面版 5.13.2（Windows 实测）；Python 3.9+（在 3.13 上测试）；Windows 上 WorkBuddy 自身需要 Git Bash，hook 命令就跑在它里面。
 
+> **入口按时机选择**：WorkBuddy 在 agent 回合进行中（聊天期间）禁用一切斜杠命令——此时 `/breakin` 发不出去（toast「聊天期间无法使用 Breakin」），回合内唯一入口是 `Ctrl+Alt+I` 热键弹窗；空闲时才可用 `/breakin` 或 CLI。详见[入口：分宿主说明](#入口分宿主说明)。
+
 ```bash
 git clone <你的仓库地址> interject && cd interject
 python adapters/workbuddy/install.py              # 写入 hooks + 技能 + 运行时 + （Windows）热键守护，删除旧 .lnk
@@ -85,7 +87,20 @@ python adapters/workbuddy/install.py --hotkey ctrl+alt+j   # 可选：换热键�
 
 数据目录默认 `~/.workbuddy/interrupt`，可用环境变量 `INTERJECT_HOME` 覆盖；installer、hook、CLI、弹窗共用同一套解析。
 
-## 热键、/breakin 命令与 CLI
+## 入口：分宿主说明
+
+### WorkBuddy（已支持）
+
+WorkBuddy 桌面端（5.13.2 实测）在 agent 回合进行中（聊天期间）会禁用一切斜杠命令：此时发 `/breakin` 会弹 toast「聊天期间无法使用 Breakin」，消息不提交、hook 不触发。这是 UI 层规则，hooks 绕不过。因此按时机选入口：
+
+| 时机 | 可用入口 |
+| --- | --- |
+| 回合进行中 | `Ctrl+Alt+I` 热键弹窗（预热守护约 30ms 弹出，插话在下一个工具边界 deny 注入）；CLI `interject add` |
+| 空闲 | 对话框 `/breakin 文本`（排队：block 不进模型，下一回合第一个工具边界送达）；CLI `interject add` |
+| 管理队列 | `/breakin list` / `/breakin clear`；`interject list` / `interject clear` |
+| 任何时机 | CLI：`interject add / popup / list / clear / status` |
+
+以下为 WorkBuddy 各入口的细节。
 
 **对话框命令 `/breakin`（WorkBuddy，免切窗口）**
 
@@ -126,6 +141,18 @@ macOS / Linux 用 `~/.workbuddy/interrupt/app/bin/interject`，或任何平台�
 - `popup` 与 `daemon` 仅 Windows；其它平台明确报错并返回非 0（用 `add`）。
 
 **平台降级**：热键守护仅 Windows。macOS / Linux、或者 Windows 上找不到带 tkinter 的 Python 时，`install.py` 不报错，打印提示并降级为纯 CLI 模式（不安装守护、不删除 .lnk 之外的东西）。`--autostart` / `--no-autostart` 已废弃，只为兼容旧脚本保留，只会打印废弃提示并照常清理旧残留。
+
+### 计划适配器（尚未实现）
+
+以下两个适配器还在规划中，本仓库尚未包含其代码；这里只写设计与依据，不代表已支持。
+
+#### Trae IDE / Trae CLI（规划中，`adapters/trae/`）
+
+Trae 的官方 hooks 体系与本项目的协议同构：事件含 `SessionStart` / `UserPromptSubmit` / `PreToolUse` / `PostToolUse` / `Stop` / `Notification`，hook 可输出 `hookSpecificOutput.additionalContext`、`permissionDecision: "deny"`、`decision: "block"` 或退出码 2，且官方支持导入 Claude Code hooks 配置（Windows 下 hook 默认走 PowerShell）。入口规划与 WorkBuddy 相同：热键弹窗 + `/breakin`——Trae 的 `UserPromptSubmit` 支持 `decision block`，空闲排队行为与 WorkBuddy 的 `/breakin` 一致；回合内热键路径的可用性取决于 Trae 自己的 UI，文档将如实标注「待实测」。
+
+#### dsh / DeepSeek Harness（规划中，`adapters/dsh/`）
+
+dsh 的 Cordis waterfall 提供 `agent/pre-step` 与 `tools/pre-execute` 等可拦截事件，且有原生 steering：`agent.steer()` 可以把用户输入驱动回**正在进行的回合**，并在步间 drain steering 队列。因此 dsh 版可以在步间直接注入，不必依赖工具边界 deny，体验比 WorkBuddy 更接近「即时打断」。入口规划：热键弹窗 + CLI +（可选）dsh 侧命令。
 
 ## 限制（如实）
 
@@ -183,7 +210,8 @@ python adapters/workbuddy/uninstall.py --purge  # 连收件箱、游标、日志
 
 ## Roadmap
 
-- `adapters/dsh/`：DeepSeek Harness 插件适配（规划中，本仓库暂未包含）。
+- `adapters/trae/`：Trae IDE / Trae CLI 适配（规划中，见「计划适配器」）。
+- `adapters/dsh/`：DeepSeek Harness 插件适配（规划中，本仓库暂未包含，见「计划适配器」）。
 - 更多宿主适配：任何支持「工具前拦截 / 工具后附言 / 收尾拦截 / 用户输入」四类事件的 hooks 引擎都可以按 `adapters/workbuddy/` 的形状接入，模型侧协议（`skills/breakin/SKILL.md`）不需要改。
 
 ## English (short)

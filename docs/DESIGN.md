@@ -148,6 +148,16 @@ CLI 侧对应 `interject daemon start|stop|status`、`interject popup`（daemon 
 
 非主会话直接返回，不输出、不消费游标，日志记 `outcome=skip_subagent`。
 
+### 宿主入口矩阵
+
+各宿主提供的事件点与 UI 限制不同，入口的可用时机也不同。WorkBuddy 已支持；Trae 与 dsh 为规划中的适配器（`adapters/trae/`、`adapters/dsh/`，尚未实现），下表只写设计与依据。
+
+| 宿主 | 拦截点 / 注入机制 | UI 限制 | 状态 |
+| --- | --- | --- | --- |
+| WorkBuddy 桌面 5.13.2 | 工具边界：`PreToolUse` deny / `PostToolUse` additionalContext / `Stop` block；`UserPromptSubmit` block 用于 `/breakin` 空闲排队 | 回合进行中（聊天期间）禁用一切斜杠命令（toast「聊天期间无法使用 Breakin」），消息不提交、hook 不触发；这是 UI 层规则，hooks 绕不过。回合内唯一入口是热键弹窗（预热守护约 30ms） | 已支持 |
+| Trae IDE / CLI | hooks 体系同构：`SessionStart` / `UserPromptSubmit` / `PreToolUse` / `PostToolUse` / `Stop` / `Notification`；输出 `hookSpecificOutput.additionalContext`、`permissionDecision: deny`、`decision: block`、退出码 2；官方支持导入 Claude Code hooks 配置，Windows 下 hook 默认走 PowerShell。`/breakin` 用 `UserPromptSubmit` block 空闲排队，同 WorkBuddy | 回合内热键路径的可用性取决于 Trae 实际 UI，待实测 | 规划 |
+| dsh / DeepSeek Harness | Cordis waterfall：`agent/pre-step`、`tools/pre-execute` 可拦截；原生 steering——`agent.steer()` 把输入驱动回正在进行的回合，步间 drain steering 队列，可在步间直接注入，不必依赖工具边界 deny | 无已知斜杠命令限制；入口规划为热键弹窗 + CLI +（可选）dsh 侧命令 | 规划 |
+
 ## 4. 生命周期
 
 ```
