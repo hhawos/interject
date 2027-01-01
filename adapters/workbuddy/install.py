@@ -6,7 +6,8 @@
 Idempotent. What it does:
   1. copies the runtime (core.py, hook, CLI, and on Windows the popup + hotkey
      daemon) to ~/.workbuddy/interrupt/app/ and creates the data files there
-  2. copies skills/interrupt/SKILL.md to ~/.workbuddy/skills/interrupt/
+  2. copies skills/breakin/SKILL.md to ~/.workbuddy/skills/breakin/ and removes
+     the old ~/.workbuddy/skills/interrupt/ when it belongs to this plugin
   3. merges 5 hook entries (PreToolUse / PostToolUse / Stop / UserPromptSubmit /
      SessionStart) into ~/.workbuddy/settings.json, keeping every other key
      untouched. Backs the file up to settings.json.bak-interrupt-<timestamp>
@@ -82,20 +83,54 @@ def settings_path() -> Path:
 
 
 def skill_source() -> Path:
-    """skills/interrupt/SKILL.md of the repo this adapter lives in."""
+    """skills/breakin/SKILL.md of the repo this adapter lives in."""
     here = repo_root()
     candidates = [
-        here.parent.parent / "skills" / "interrupt" / "SKILL.md",  # repo/adapters/workbuddy -> repo/skills/...
+        here.parent.parent / "skills" / "breakin" / "SKILL.md",  # repo/adapters/workbuddy -> repo/skills/...
         here / "SKILL.md",
     ]
     for c in candidates:
         if c.is_file():
             return c
-    raise FileNotFoundError("找不到 skills/interrupt/SKILL.md（请从完整的仓库目录运行 install.py）")
+    raise FileNotFoundError("找不到 skills/breakin/SKILL.md（请从完整的仓库目录运行 install.py）")
 
 
 def skill_target() -> Path:
+    return wb_home() / "skills" / "breakin"
+
+
+def legacy_skill_dir() -> Path:
+    """Skill dir of the old name (slash command /interrupt moved to the host)."""
     return wb_home() / "skills" / "interrupt"
+
+
+def _skill_is_ours(p: Path) -> bool:
+    """True when <p>/SKILL.md is the skill shipped by this plugin (old or new name)."""
+    md = p / "SKILL.md"
+    if not p.is_dir() or not md.is_file():
+        return False
+    try:
+        head = md.read_text(encoding="utf-8", errors="replace")[:400]
+    except OSError:
+        return False
+    for m in ("name: interrupt", "name: breakin"):
+        if m in head:
+            return True
+    return False
+
+
+def remove_legacy_skill() -> str:
+    """Delete ~/.workbuddy/skills/interrupt/ when it is our old install (idempotent)."""
+    p = legacy_skill_dir()
+    if not p.exists():
+        return "旧技能目录 skills/interrupt: 无"
+    if not _skill_is_ours(p):
+        return f"旧技能目录 skills/interrupt: 存在但不是本插件安装的，跳过（请手动处理 {p}）"
+    try:
+        shutil.rmtree(p)
+        return f"旧技能目录 skills/interrupt: 已删除（skill 已改名为 breakin）"
+    except OSError as e:
+        return f"旧技能目录 skills/interrupt: 删除失败 {e}"
 
 
 def startup_dir() -> Path:
@@ -306,7 +341,7 @@ def stop_legacy_widget() -> str:
 
 def cleanup_legacy() -> list[str]:
     return [remove_legacy_startup(), remove_legacy_task(), stop_legacy_widget(),
-            remove_hotkey_shortcut()]
+            remove_hotkey_shortcut(), remove_legacy_skill()]
 
 
 # ------------------------------------------------------------------ hook command

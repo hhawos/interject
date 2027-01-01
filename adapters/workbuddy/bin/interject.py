@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""interject - CLI for the interrupt skill.
+"""interject - CLI for the breakin skill.
 
 Usage:
   interject add "文本"        写入一条插话（也可以 echo 文本 | interject add）

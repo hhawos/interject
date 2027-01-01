@@ -2,13 +2,13 @@
 
 在 AI agent 任务**运行期间**插一句话，把它的方向掰回来。
 
-按一个热键（默认 `Ctrl+Alt+I`），或者在对话框发 `/interrupt 别用方案B，改走A`，或者跑一条命令，写下「别改测试文件，只改源码」。正在跑的任务在下一个回合边界收到这句话，当作你的最新最高优先级指示：停下原方向、一句话复述、重新规划、继续。
+按一个热键（默认 `Ctrl+Alt+I`），或者在对话框发 `/breakin 别用方案B，改走A`，或者跑一条命令，写下「别改测试文件，只改源码」。正在跑的任务在下一个回合边界收到这句话，当作你的最新最高优先级指示：停下原方向、一句话复述、重新规划、继续。
 
 **随 WorkBuddy 启动即待命，热键近乎即时。** 一个轻量 `pythonw` 驻留守护由 WorkBuddy 的 `SessionStart` hook 拉起，启动时就预热好一个隐藏 Tk 窗口与弹窗 UI，独立线程 `RegisterHotKey(Ctrl+Alt+I)` 待命。只有 WorkBuddy 在前台时按热键才弹窗（其它软件前台时忽略，不抢键）；回车写入收件箱后隐藏弹窗、刷新列表并继续待命，Esc 隐藏继续待命。它不是后台任务工具启动的，不在 WorkBuddy 侧边栏显示，也没有系统开机自启项。
 
 > **先说清楚它能做什么、不能做什么**
 >
-> - 光装一份 `SKILL.md` **做不到**运行中插话。本工具靠宿主提供的 hooks 在回合边界把插话注入模型上下文；`skills/interrupt/SKILL.md` 只定义模型收到之后怎么做。
+> - 光装一份 `SKILL.md` **做不到**运行中插话。本工具靠宿主提供的 hooks 在回合边界把插话注入模型上下文；`skills/breakin/SKILL.md` 只定义模型收到之后怎么做。
 > - **不能打断正在流式生成的 thinking / 文本。** 插话在边界生效：下一次工具调用之前（拦下该调用并说明原因）、一次工具返回之后（附加提示）、或模型准备结束回合时（阻止收尾并继续）。
 > - 目前只适配了 WorkBuddy 桌面版（在 5.13.2 / Windows 上实测）。适配层是独立的，见 [Roadmap](#roadmap)。
 
@@ -18,7 +18,7 @@
 README.md
 LICENSE                                  MIT
 docs/DESIGN.md                           协议与生命周期：消息格式、游标、边界、为何不能打断流式 thinking
-skills/interrupt/SKILL.md                模型侧「插话协议」：识别 <user-interjection>，立刻停、复述、重规划、继续
+skills/breakin/SKILL.md                模型侧「插话协议」：识别 <user-interjection>，立刻停、复述、重规划、继续
 adapters/workbuddy/                      WorkBuddy 适配器（Windows / macOS / Linux）
   install.py  uninstall.py  core.py
   hooks/interject_hook.py                hook 进程：按事件名分发 deny / additionalContext / block / keep
@@ -34,22 +34,22 @@ adapters/workbuddy/                      WorkBuddy 适配器（Windows / macOS /
 ## 原理（一图流）
 
 ```
-  你 ──(热键弹窗 / interject popup / interject add / 对话框 /interrupt 内容)──►  inbox.jsonl   ~/.workbuddy/interrupt/
+  你 ──(热键弹窗 / interject popup / interject add / 对话框 /breakin 内容)──►  inbox.jsonl   ~/.workbuddy/interrupt/
                                           │
        WorkBuddy 在每个边界触发 hooks ◄────┘
          PreToolUse        有未投递插话 → deny，理由=插话原文+指令（该工具调用被拦，模型必须重规划）
          PostToolUse       有未投递插话 → additionalContext（拼进工具结果）
          Stop              有未投递插话 → {"decision":"block"}（不许收尾，继续干）
-         UserPromptSubmit  prompt 是 /interrupt … → 写收件箱，block 整条 prompt（不进模型）
+         UserPromptSubmit  prompt 是 /breakin … → 写收件箱，block 整条 prompt（不进模型）
                            其他 prompt（你在对话框亲自发消息）→ 保留 pending，日志 outcome=kept
   SessionStart         启动轻量热键守护（daemon 已在跑则直接返回）
                                           │
-      模型读到 <user-interjection> ──► 按 skills/interrupt/SKILL.md：立刻停 → 一句话复述 → 重规划 → 继续
+      模型读到 <user-interjection> ──► 按 skills/breakin/SKILL.md：立刻停 → 一句话复述 → 重规划 → 继续
 ```
 
 - **队列投递，不是流式中断。** 收件箱是本地 append-only JSONL，与宿主进程无关；hook 每次是一个新进程，读收件箱和游标，投递后前移游标。
 - 插话按会话隔离：新对话不显示旧对话历史，也不会重新注入旧会话消费过的插话；每条插话对每个会话至多投递一次。
-- **普通对话消息绝不作废插话。** 发普通消息时 `UserPromptSubmit` 记 `outcome=kept`，pending 原样留下，在当前/下一个回合的 `PreToolUse` / `PostToolUse` / `Stop` 边界照常注入。只有弹窗点「待消费」行正文回填、点 `×` 删除、或显式 `interject clear` / `/interrupt clear` 才清除待消费插话。
+- **普通对话消息绝不作废插话。** 发普通消息时 `UserPromptSubmit` 记 `outcome=kept`，pending 原样留下，在当前/下一个回合的 `PreToolUse` / `PostToolUse` / `Stop` 边界照常注入。只有弹窗点「待消费」行正文回填、点 `×` 删除、或显式 `interject clear` / `/breakin clear` 才清除待消费插话。
 - hook 永不阻断：任何异常都只记日志、退出码 0；命令末尾固定 `exit 0`。
 - 协议、状态机、并发与失败模式详见 [`docs/DESIGN.md`](docs/DESIGN.md)。
 
@@ -69,7 +69,7 @@ python adapters/workbuddy/install.py --hotkey ctrl+alt+j   # 可选：换热键�
 2. 新开一个任务，让它至少调用一次工具（例如「用 Bash 跑 `echo hi`」）。
 3. 看 `~/.workbuddy/interrupt/events.log`：出现 `{"event": "hook.fired", "hook_event": "PreToolUse", ..., "outcome": "none"}` 说明 hook 已经在工作；`widget.log` 出现 `hotkey.daemon.ready` 说明热键守护已待命。
 4. 在 WorkBuddy 前台按 `Ctrl+Alt+I`（或跑 `interject popup`），输入一句明显改方向的话，回车。弹窗隐藏、`daemon` 继续待命，`interject list` 能看到这条 `PENDING`。下一条 `hook.fired` 的 `outcome` 是 `deny`（工具调用前）或 `block`（收尾时），模型回复里应该先用一句话复述你的新指示。
-5. 不想切窗口：直接在对话框发送 `/interrupt 别用方案B，改走A`。对话里会出现一条被拦下的提示（`已写入插话（id=…，待消费 N 条）`）而不是模型回复；`interject list` 里它是 `PENDING`、`source=slash`，`events.log` 记 `outcome=slash_add`。`/interrupt` 单独发返回待消费条数与用法，`/interrupt list` / `/interrupt clear` 看队列 / 清空。
+5. 不想切窗口：直接在对话框发送 `/breakin 别用方案B，改走A`。对话里会出现一条被拦下的提示（`已写入插话（id=…，待消费 N 条）`）而不是模型回复；`interject list` 里它是 `PENDING`、`source=slash`，`events.log` 记 `outcome=slash_add`。`/breakin` 单独发返回待消费条数与用法，`/breakin list` / `/breakin clear` 看队列 / 清空。
 
 装了什么：
 
@@ -77,7 +77,7 @@ python adapters/workbuddy/install.py --hotkey ctrl+alt+j   # 可选：换热键�
 | --- | --- |
 | `~/.workbuddy/settings.json` | 合并进 5 条 hooks（含 `SessionStart`；`hooks` 键之外一个字节都不动；先备份为 `settings.json.bak-interrupt-<时间戳>`） |
 | `~/.workbuddy/interrupt/app/` | 运行时副本（core、hook、CLI、弹窗、热键守护与启动器） |
-| `~/.workbuddy/skills/interrupt/SKILL.md` | 模型侧插话协议 |
+| `~/.workbuddy/skills/breakin/SKILL.md` | 模型侧插话协议 |
 | 数据文件 `~/.workbuddy/interrupt/` | `inbox.jsonl`、`cursor.json`、`config.json`、`events.log`、`widget.log`、`daemon.pid`（已存在的不覆盖） |
 | `daemon.pid` + 命名互斥量（仅 Windows，带 tkinter 的 Python） | `SessionStart` 拉起的轻量 `pythonw` 守护，单实例，监听 `Ctrl+Alt+I`，仅 WorkBuddy 前台生效 |
 
@@ -85,14 +85,16 @@ python adapters/workbuddy/install.py --hotkey ctrl+alt+j   # 可选：换热键�
 
 数据目录默认 `~/.workbuddy/interrupt`，可用环境变量 `INTERJECT_HOME` 覆盖；installer、hook、CLI、弹窗共用同一套解析。
 
-## 热键、/interrupt 命令与 CLI
+## 热键、/breakin 命令与 CLI
 
-**对话框命令 `/interrupt`（WorkBuddy，免切窗口）**
+**对话框命令 `/breakin`（WorkBuddy，免切窗口）**
 
-- `/interrupt 别用方案B，改走A`：这行字**不会**作为新一轮对话发给模型。`UserPromptSubmit` hook 拦下整条 prompt（输出 `{"decision":"block","reason":"已写入插话（id=…，待消费 N 条）…"}`），把内容写进 `inbox.jsonl`（`source="slash"`），正在跑的回合在下一个边界照常收到 `<user-interjection>`。
-- `/interrupt`（不带内容）：返回当前会话待消费条数 + 用法，同样不进模型。`/interrupt list` 看当前会话待消费列表，`/interrupt clear` 清空当前会话可认领的待消费。
-- 内容两端成对的引号会去掉（`"…"`、`'…'`、`“…”`），引号里的 `"list"` / `"clear"` 当正文；支持多行。不是 `/interrupt` 开头的消息（含 `/interruptx`、句中出现 `/interrupt`）正常对话，`UserPromptSubmit` 记 `outcome=kept`，**不清空待消费插话**。
-- `/interrupt` 也正好是已安装技能名，WorkBuddy 会先按技能展开 prompt 再触发 hook；hook 两种形态都认（`<command-name>/interrupt</command-name>` + `<command-args>`，或原始 `/interrupt …` 文本），展开后的技能正文随整条 prompt 一起被拦下，不会进模型。协议出处与实测见 [`adapters/workbuddy/README.md`](adapters/workbuddy/README.md)。
+> 曾用名 `/interrupt`，已让位给宿主自己的同名命令，hook 不再匹配它。
+
+- `/breakin 别用方案B，改走A`：这行字**不会**作为新一轮对话发给模型。`UserPromptSubmit` hook 拦下整条 prompt（输出 `{"decision":"block","reason":"已写入插话（id=…，待消费 N 条）…"}`），把内容写进 `inbox.jsonl`（`source="slash"`），正在跑的回合在下一个边界照常收到 `<user-interjection>`。
+- `/breakin`（不带内容）：返回当前会话待消费条数 + 用法，同样不进模型。`/breakin list` 看当前会话待消费列表，`/breakin clear` 清空当前会话可认领的待消费。
+- 内容两端成对的引号会去掉（`"…"`、`'…'`、`“…”`），引号里的 `"list"` / `"clear"` 当正文；支持多行。不是 `/breakin` 开头的消息（含 `/breakinx`、句中出现 `/breakin`）正常对话，`UserPromptSubmit` 记 `outcome=kept`，**不清空待消费插话**。
+- `/breakin` 也正好是已安装技能名，WorkBuddy 会先按技能展开 prompt 再触发 hook；hook 两种形态都认（`<command-name>/breakin</command-name>` + `<command-args>`，或原始 `/breakin …` 文本），展开后的技能正文随整条 prompt 一起被拦下，不会进模型。协议出处与实测见 [`adapters/workbuddy/README.md`](adapters/workbuddy/README.md)。
 
 **热键守护与预热弹窗（仅 Windows，需要带 tkinter 的 Python）**
 
@@ -129,10 +131,10 @@ macOS / Linux 用 `~/.workbuddy/interrupt/app/bin/interject`，或任何平台�
 
 - **不能打断正在流式生成的 thinking / 文本**；插话只在回合边界生效：下一个工具调用前、一次工具返回后、回合结束前。机理见 [`docs/DESIGN.md`](docs/DESIGN.md) 第 7 节。
 - 整个回合都不调用工具且已经结束时，插话留在收件箱，等该会话下一次边界；你在对话框里直接发普通消息不会清掉它，后续边界仍会注入。
-- `/interrupt` 走同一条队列与边界，不能打断正在流式生成的 thinking / 文本；空闲时发 `/interrupt` 写下的插话没有回合可注入，会留在收件箱等下一个边界（不会因普通消息被作废）。桌面端「回合运行中输入框能不能发送」取决于 WorkBuddy UI（有的版本会把运行中发的消息排队到回合结束才提交），这一步没有自动化端到端验证；若被排队，就改用热键或 `interject add`。
+- `/breakin` 走同一条队列与边界，不能打断正在流式生成的 thinking / 文本；空闲时发 `/breakin` 写下的插话没有回合可注入，会留在收件箱等下一个边界（不会因普通消息被作废）。桌面端「回合运行中输入框能不能发送」取决于 WorkBuddy UI（有的版本会把运行中发的消息排队到回合结束才提交），这一步没有自动化端到端验证；若被排队，就改用热键或 `interject add`。
 - 你手动点「停止」时，引擎会丢弃 `Stop` hook 的 block，插话留在队列，等下次工具调用再注入。
 - **子代理不消费也不接收插话**（子代理事件带父会话 id，让它消费会吞掉消息）；纠正发生在主会话的下一步。
-- 弹窗点「待消费」行正文回填、点 `×`（任何状态）与显式 `clear`（`/interrupt clear` / `interject clear`）会清除待消费插话；这些删除都全局写 `deleted` 与 `voided`，历史 `inbox.jsonl` 保留。已消费 / 已作废行点正文只回填不删除，旧的 `voided` 条目仍以删除线灰显留在列表里，可点 `×` 移除。
+- 弹窗点「待消费」行正文回填、点 `×`（任何状态）与显式 `clear`（`/breakin clear` / `interject clear`）会清除待消费插话；这些删除都全局写 `deleted` 与 `voided`，历史 `inbox.jsonl` 保留。已消费 / 已作废行点正文只回填不删除，旧的 `voided` 条目仍以删除线灰显留在列表里，可点 `×` 移除。
 - 点正文回填、点 `×` 只改本地收件箱与游标，已经注入模型的历史无法撤回；想纠正已经发给模型的插话，只能回填改写后再发一条新插话（新 id、当前会话、待消费）。
 - hook 每次调用是一个新 Python 进程。经 Git Bash 实测 8 次为 209–253 ms（中位 217 ms），空闲后首次最高约 0.5 s，这笔开销加到每个工具调用上。介意的话可以在 `settings.json` 里删掉 `hooks.PostToolUse`，或只在需要时安装。
 - 注入文本是提示，不是硬约束：模型偶尔会无视「立刻停」。重新插一条更明确的通常管用。
@@ -168,7 +170,7 @@ python adapters/workbuddy/uninstall.py --purge  # 连收件箱、游标、日志
 先跑 `interject daemon status`：守护没在跑就 `interject daemon start`，或重开 WorkBuddy 让 `SessionStart` 拉起。再看 `widget.log` 尾部：`hotkey.daemon.ready` 表示已待命，`hotkey.ignored` 表示按下时 WorkBuddy 不在前台，`hotkey.daemon.register_failed` 表示热键被别的程序占用（改 `config.json` 后重跑 `install.py`）。`interject popup` 与 `interject add "…"` 永远可用。
 
 **Q：模型收到了插话却继续原方向？**
-确认 `~/.workbuddy/skills/interrupt/SKILL.md` 存在（重跑 `install.py` 会写上）；再插一条更明确、更短的。
+确认 `~/.workbuddy/skills/breakin/SKILL.md` 存在（重跑 `install.py` 会写上）；再插一条更明确、更短的。
 
 **Q：为什么不能像聊天那样直接打断它？**
 宿主没有提供往运行中的回合插入用户消息的接口；本工具只能用宿主 hooks 在边界投递。详见 [`docs/DESIGN.md`](docs/DESIGN.md) 第 1、7 节。
@@ -182,11 +184,11 @@ python adapters/workbuddy/uninstall.py --purge  # 连收件箱、游标、日志
 ## Roadmap
 
 - `adapters/dsh/`：DeepSeek Harness 插件适配（规划中，本仓库暂未包含）。
-- 更多宿主适配：任何支持「工具前拦截 / 工具后附言 / 收尾拦截 / 用户输入」四类事件的 hooks 引擎都可以按 `adapters/workbuddy/` 的形状接入，模型侧协议（`skills/interrupt/SKILL.md`）不需要改。
+- 更多宿主适配：任何支持「工具前拦截 / 工具后附言 / 收尾拦截 / 用户输入」四类事件的 hooks 引擎都可以按 `adapters/workbuddy/` 的形状接入，模型侧协议（`skills/breakin/SKILL.md`）不需要改。
 
 ## English (short)
 
-**interject** lets you cut into a running AI agent turn with a one-line correction. You write the correction through a pre-warmed low-latency hotkey popup (Windows, `Ctrl+Alt+I`, handled by a lightweight resident daemon started from WorkBuddy's `SessionStart` hook and active only while WorkBuddy is foreground), the dialog command `/interrupt <text>` (the `UserPromptSubmit` hook blocks the prompt, writes it to the inbox and never sends it to the model), or a tiny CLI; a host hook delivers it at the next turn boundary as a `<user-interjection>` message, and the bundled skill tells the model to stop, restate the new direction, replan and continue. Ordinary conversation prompts never discard pending interjections; clicking a popup row's text refills its full original text into the input box, removing the source entry only for pending rows (consumed and voided rows stay struck through), while `×` always removes the entry without refilling. Pressing Enter after a refill submits a new interjection with a new id; text already injected into the model cannot be recalled, so send a new interjection to correct it. No OS autostart and no background task shown in WorkBuddy's sidebar.
+**interject** lets you cut into a running AI agent turn with a one-line correction. You write the correction through a pre-warmed low-latency hotkey popup (Windows, `Ctrl+Alt+I`, handled by a lightweight resident daemon started from WorkBuddy's `SessionStart` hook and active only while WorkBuddy is foreground), the dialog command `/breakin <text>` (the `UserPromptSubmit` hook blocks the prompt, writes it to the inbox and never sends it to the model), or a tiny CLI; a host hook delivers it at the next turn boundary as a `<user-interjection>` message, and the bundled skill tells the model to stop, restate the new direction, replan and continue. Ordinary conversation prompts never discard pending interjections; clicking a popup row's text refills its full original text into the input box, removing the source entry only for pending rows (consumed and voided rows stay struck through), while `×` always removes the entry without refilling. Pressing Enter after a refill submits a new interjection with a new id; text already injected into the model cannot be recalled, so send a new interjection to correct it. No OS autostart and no background task shown in WorkBuddy's sidebar.
 
 Honest scope:
 

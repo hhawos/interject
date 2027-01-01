@@ -4,7 +4,8 @@
     python uninstall.py [--purge]
 
 Removes: our hook entries from ~/.workbuddy/settings.json (backed up first),
-~/.workbuddy/interrupt/app/, ~/.workbuddy/skills/interrupt/, the old Windows
+~/.workbuddy/interrupt/app/, ~/.workbuddy/skills/breakin/ (plus the legacy
+~/.workbuddy/skills/interrupt/ when it belongs to this plugin), the old Windows
 Start Menu shortcut (Interject 插话.lnk) plus leftovers of older designs
 (Startup\\Interrupt Hotkey.vbs, the InterjectWidget scheduled task), and stops
 the hotkey daemon and any running popup. Keeps user data (inbox.jsonl,
@@ -95,7 +96,7 @@ def main(argv: list[str] | None = None) -> int:
         res = unpatch_settings()
         app_msg = rmtree(ins.app_dir())
         skill_msg = rmtree(ins.skill_target())
-        legacy = [remove_shortcut()]
+        legacy = [ins.remove_legacy_skill(), remove_shortcut()]
         if ins.is_windows():
             legacy.append(ins.remove_legacy_startup())
             legacy.append(ins.remove_legacy_task())

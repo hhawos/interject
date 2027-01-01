@@ -8,7 +8,7 @@ Events handled:
   PreToolUse        pending interjections -> permissionDecision deny + reason
   PostToolUse       pending interjections -> additionalContext (no block)
   Stop              pending interjections -> {"decision":"block","reason":...}
-  UserPromptSubmit  `/interrupt ...` slash command -> write inbox, block prompt
+  UserPromptSubmit  `/breakin ...` slash command -> write inbox, block prompt
                     any other prompt -> keep pending interjections (never auto-void)
   SessionStart      no output (hotkey daemon is started by a dedicated launcher)
 """
@@ -96,11 +96,13 @@ def where_post(tool: str) -> str:
 
 WHERE_STOP = "用户在你结束回合之前插话（最高优先级，立即照做）"
 
-# /interrupt slash command (UserPromptSubmit). The installed `interrupt` skill has
-# the same name, so WorkBuddy expands `/interrupt ...` into the skill text plus
-# `<command-message>interrupt</command-message> <command-name>/interrupt</command-name>
+# /breakin slash command (UserPromptSubmit). The installed `breakin` skill has
+# the same name, so WorkBuddy expands `/breakin ...` into the skill text plus
+# `<command-message>breakin</command-message> <command-name>/breakin</command-name>
 #  <command-args>...</command-args>` before UserPromptSubmit fires. Match both shapes.
-SLASH_CMD = "/interrupt"
+# `/interrupt` belongs to the host's own command now and is never matched here:
+# prompts starting with it are treated as ordinary messages.
+SLASH_CMD = "/breakin"
 CMD_NAME_RE = re.compile(r"<command-name>\s*" + re.escape(SLASH_CMD) + r"\s*</command-name>")
 ARGS_TAG_RE = re.compile(r"<command-args>([\s\S]*?)</command-args>")
 USER_QUERY_RE = re.compile(r"<user_query>([\s\S]*?)</user_query>")
@@ -117,10 +119,10 @@ def unquote_args(args: str) -> tuple[str, bool]:
     return a, False
 
 
-def parse_interrupt_command(raw: str) -> tuple[str, bool, str] | None:
-    """Return (args, quoted, form) when the prompt is the /interrupt command, else None.
+def parse_slash_command(raw: str) -> tuple[str, bool, str] | None:
+    """Return (args, quoted, form) when the prompt is the /breakin command, else None.
 
-    form is "skill" for the WorkBuddy-expanded shape and "raw" for text starting with /interrupt.
+    form is "skill" for the WorkBuddy-expanded shape and "raw" for text starting with /breakin.
     """
     text = (raw or "").strip()
     if not text:
@@ -143,15 +145,15 @@ def slash_usage() -> str:
     hotkey = core.load_config().get("hotkey") or core.DEFAULT_HOTKEY
     return (
         "用法：\n"
-        "  /interrupt 内容      写入一条插话，给当前正在运行的回合在下一个边界处理\n"
-        "  /interrupt list      查看待消费插话\n"
-        "  /interrupt clear     清空待消费插话\n"
+        "  /breakin 内容      写入一条插话，给当前正在运行的回合在下一个边界处理\n"
+        "  /breakin list      查看待消费插话\n"
+        "  /breakin clear     清空待消费插话\n"
         f"也可以用热键 {hotkey}（WorkBuddy 前台生效）或 interject add \"…\"。"
     )
 
 
 def handle_slash(args: str, quoted: bool, form: str, sid: str) -> None:
-    """UserPromptSubmit for `/interrupt ...`: never reaches the model, always blocks."""
+    """UserPromptSubmit for `/breakin ...`: never reaches the model, always blocks."""
     key = "" if quoted else args.strip().lower()
 
     if key == "list":
@@ -205,7 +207,7 @@ def handle(data: dict) -> None:
         return
 
     if event == "UserPromptSubmit":
-        cmd = parse_interrupt_command(str(data.get("prompt") or ""))
+        cmd = parse_slash_command(str(data.get("prompt") or ""))
         if cmd is not None:
             handle_slash(cmd[0], cmd[1], cmd[2], sid)
             return

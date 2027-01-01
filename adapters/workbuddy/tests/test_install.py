@@ -171,7 +171,7 @@ class TestPathResolution(unittest.TestCase):
     def test_skill_source_points_into_repo(self):
         src = installer.skill_source()
         self.assertEqual(src.name, "SKILL.md")
-        self.assertEqual(src.parent.name, "interrupt")
+        self.assertEqual(src.parent.name, "breakin")
         self.assertEqual(src.parent.parent.name, "skills")
 
 

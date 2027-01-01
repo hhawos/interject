@@ -10,7 +10,7 @@
 
 1. 把用户的话写进一个**本地收件箱**（append-only JSONL），与宿主进程完全解耦；
 2. 由 hooks 在**下一个回合边界**把收件箱里未投递的条目取出来，包装成带 `<user-interjection>` 标签的注入文本；
-3. 模型按 `skills/interrupt/SKILL.md` 的协议处理：立刻停、复述、重规划、继续。
+3. 模型按 `skills/breakin/SKILL.md` 的协议处理：立刻停、复述、重规划、继续。
 
 一句话：**插话是队列投递，不是流式中断。** 纯 SKILL.md 做不到运行中插话，必须有宿主 hooks 这个投递通道。
 
@@ -31,7 +31,7 @@
 | `id` | 12 位十六进制随机串，投递与作废的唯一键 |
 | `ts` | epoch 秒（float），多条按 `(ts, id)` 升序投递 |
 | `text` | 用户原文，已 `strip()`，不允许空 |
-| `source` | `hotkey` / `cli` / `slash`（对话框 `/interrupt` 命令）/ 其它调用方自定义 |
+| `source` | `hotkey` / `cli` / `slash`（对话框 `/breakin` 命令）/ 其它调用方自定义 |
 | `sid` | 归属会话 id；`""` 表示未归属，旧行缺 `sid` 也按未归属处理 |
 
 读取时容错：坏行跳过、重复 id 只取第一条、空 text 丢弃、超过 1000 行时裁剪最旧的。裁剪由 `add_interjection` 在加锁后执行。
@@ -51,14 +51,14 @@
 }
 ```
 
-- `voided`：全局作废的 id（显式 `interject clear` / `/interrupt clear`，或历史版本遗留的自动作废；普通对话消息不再写这里）。弹窗点 `×` 也会写这里。
+- `voided`：全局作废的 id（显式 `interject clear` / `/breakin clear`，或历史版本遗留的自动作废；普通对话消息不再写这里）。弹窗点 `×` 也会写这里。
 - `deleted`：用户在弹窗点「待消费」行正文回填或点 `×` 手动移走的 id；同时一定在 `voided` 里，列表直接过滤这些 id，使其立即消失。已消费 / 已作废行点正文只回填，不写 `deleted` 或 `voided`。
 - `sessions[sid].consumed`：该会话已投递的 id。
 - 三个 id 列表各保留最近 800 个 id，会话记录最多保留最近更新的 60 个，避免文件无限增长。读旧 cursor 时缺 `deleted` 视为空列表。
 
 一条插话对某个会话 `sid` 是 **pending（待投递）** 当且仅当：`owner_session(entry, st) ∈ {None, sid}` 且 `id ∉ voided ∪ deleted` 且 `id ∉ sessions[sid].consumed`。
 
-`pending_all` / `void_pending` 使用同一范围（未传 `sid` 时从 `events.log` 推断当前会话）。`void_pending` 现在仅供显式 clear 调用，普通 `UserPromptSubmit` 不再触碰它；未归属条目由第一次投递它的 hook 调用 `claim_entries` 写回 `sid` 认领，之后只对那个会话可见。弹窗提交、CLI `add` 和 `/interrupt` 都只在 `events.log` 最近一条带 `session_id` 的事件距今不超过 120 秒时写入 `sid`，否则留空，避免空闲预写插话误绑到上个会话。
+`pending_all` / `void_pending` 使用同一范围（未传 `sid` 时从 `events.log` 推断当前会话）。`void_pending` 现在仅供显式 clear 调用，普通 `UserPromptSubmit` 不再触碰它；未归属条目由第一次投递它的 hook 调用 `claim_entries` 写回 `sid` 认领，之后只对那个会话可见。弹窗提交、CLI `add` 和 `/breakin` 都只在 `events.log` 最近一条带 `session_id` 的事件距今不超过 120 秒时写入 `sid`，否则留空，避免空闲预写插话误绑到上个会话。
 
 ### 其它文件
 
@@ -95,28 +95,30 @@ CLI 侧对应 `interject daemon start|stop|status`、`interject popup`（daemon 
 | `PreToolUse` | `*` | `{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"<注入文本>"}}`（超时 10s） | 前移 |
 | `PostToolUse` | `*` | `{"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":"<注入文本>"}}`（超时 10s） | 前移 |
 | `Stop` | 无 | `{"decision":"block","reason":"<注入文本>"}`（超时 10s） | 前移 |
-| `UserPromptSubmit` | 无 | prompt 是 `/interrupt …`（原始文本或技能展开形态）时输出 `{"decision":"block","reason":"…"}` 并写收件箱 / 报状态；否则无输出，记 `outcome=kept` 或 `none` 并带上 pending 条数，**绝不作废**（超时 10s） | 不移动 |
+| `UserPromptSubmit` | 无 | prompt 是 `/breakin …`（原始文本或技能展开形态）时输出 `{"decision":"block","reason":"…"}` 并写收件箱 / 报状态；否则无输出，记 `outcome=kept` 或 `none` 并带上 pending 条数，**绝不作废**（超时 10s） | 不移动 |
 | `SessionStart` | 无 | 命令是 `bin/start_hotkey_daemon.py`，无 stdout；幂等拉起热键守护（超时 5s） | 不移动 |
 
-没有待投递插话时：无输出、退出码 0（`/interrupt` 命令除外，它总会 `block`）。
+没有待投递插话时：无输出、退出码 0（`/breakin` 命令除外，它总会 `block`）。
 
-### 对话框命令 `/interrupt`（UserPromptSubmit 拦截）
+### 对话框命令 `/breakin`（UserPromptSubmit 拦截）
 
-除了热键和 CLI，用户在 WorkBuddy 对话框直接发 `/interrupt 别用方案B，改走A`：
+> 曾用名 `/interrupt`，已让位给宿主自己的同名命令，hook 不再匹配它。
+
+除了热键和 CLI，用户在 WorkBuddy 对话框直接发 `/breakin 别用方案B，改走A`：
 
 | 输入 | 行为 | stdout |
 | --- | --- | --- |
-| `/interrupt 内容` | `add_interjection(内容, source="slash", sid=stdin.session_id)` | `{"decision":"block","reason":"已写入插话（id=…，待消费 N 条）…"}` |
-| `/interrupt` | 只读：当前会话待消费条数 + 用法 | `{"decision":"block","reason":"插话待消费 N 条。\n用法…"}` |
-| `/interrupt list` | 只读：列出当前会话待消费（最多 10 条） | `{"decision":"block","reason":"…"}` |
-| `/interrupt clear` | `void_pending(sid=stdin.session_id)` | `{"decision":"block","reason":"已清空 N 条待消费插话。"}` |
+| `/breakin 内容` | `add_interjection(内容, source="slash", sid=stdin.session_id)` | `{"decision":"block","reason":"已写入插话（id=…，待消费 N 条）…"}` |
+| `/breakin` | 只读：当前会话待消费条数 + 用法 | `{"decision":"block","reason":"插话待消费 N 条。\n用法…"}` |
+| `/breakin list` | 只读：列出当前会话待消费（最多 10 条） | `{"decision":"block","reason":"…"}` |
+| `/breakin clear` | `void_pending(sid=stdin.session_id)` | `{"decision":"block","reason":"已清空 N 条待消费插话。"}` |
 | 其它 prompt | 保留 pending，记 `outcome=kept` / `none`，带 pending 条数 | 无输出 |
 
 协议依据（WorkBuddy 5.13.2，`resources/app.asar.unpacked/cli/dist/codebuddy-lite-wb.mjs`）：`parseHookOutput` 把 `{"decision":"block","reason":…}` 解析为 `allowed=false, blocking=true, message=reason`；`executeUserPromptSubmitHooks` 在 `!c.allowed` 时抛 `UserPromptSubmit` 阻断异常；`addHistory` 捕获后调 `recordHookBlockedMessage` 往会话写一条 `hookStatus:"blocked"` 的消息（内容就是 `reason`，用户看得到），`AgentController` 把该异常当作正常结束（`UserPromptSubmit hook blocked the prompt — treating as normal completion (cc-aligned)`），模型不会被调用，prompt 不进历史。`hookSpecificOutput.additionalContext` 不用于此命令。
 
-同名技能展开：已安装技能 `interrupt` 与命令同名，`handleSkillSlashCommand` 在 hook 之前把 `/interrupt 内容` 改写成「技能正文 + `<command-message>interrupt</command-message> <command-name>/interrupt</command-name> <command-args>内容</command-args>`」。所以 hook 同时认两种形态：prompt 里出现 `<command-name>/interrupt</command-name>` 就取 `<command-args>` 作内容（`form=skill`），否则看去掉 `<user_query>` 包装后的文本是否以 `/interrupt` 加空白开头（`form=raw`）。整条 prompt（含技能正文）被 `block`，不会进模型。
+同名技能展开：已安装技能 `breakin` 与命令同名，`handleSkillSlashCommand` 在 hook 之前把 `/breakin 内容` 改写成「技能正文 + `<command-message>breakin</command-message> <command-name>/breakin</command-name> <command-args>内容</command-args>`」。所以 hook 同时认两种形态：prompt 里出现 `<command-name>/breakin</command-name>` 就取 `<command-args>` 作内容（`form=skill`），否则看去掉 `<user_query>` 包装后的文本是否以 `/breakin` 加空白开头（`form=raw`）。整条 prompt（含技能正文）被 `block`，不会进模型。
 
-语义取舍：`/interrupt` 写入与普通对话消息都**不**作废已有待消费插话（用户并没有要求丢弃排队内容；普通消息后的下一个边界仍会注入）；命令本身不投递、不消费游标；内容两端成对引号去掉（引号包住的 `list` / `clear` 当正文）。只有弹窗点「待消费」行正文回填、点 `×` 与显式 `clear` 才清除 pending。未采用 `UserPromptSubmit` 的 `additionalContext` 作为投递通道：保守起见只保留既有 `PreToolUse` / `PostToolUse` / `Stop` 边界，避免把插话混进新一轮对话的 prompt。
+语义取舍：`/breakin` 写入与普通对话消息都**不**作废已有待消费插话（用户并没有要求丢弃排队内容；普通消息后的下一个边界仍会注入）；命令本身不投递、不消费游标；内容两端成对引号去掉（引号包住的 `list` / `clear` 当正文）。只有弹窗点「待消费」行正文回填、点 `×` 与显式 `clear` 才清除 pending。未采用 `UserPromptSubmit` 的 `additionalContext` 作为投递通道：保守起见只保留既有 `PreToolUse` / `PostToolUse` / `Stop` 边界，避免把插话混进新一轮对话的 prompt。
 
 ### 注入文本
 
@@ -158,14 +160,14 @@ CLI 侧对应 `interject daemon start|stop|status`、`interject popup`（daemon 
         │       └─ 取 pending_for(sid) → claim_entries(ids, sid) → 生成注入文本
         │          → mark_consumed(sid, ids) → 输出 JSON        status = consumed（对 sid）
         │
-        ├── 用户在对话框直接发消息（UserPromptSubmit，非 /interrupt）
+        ├── 用户在对话框直接发消息（UserPromptSubmit，非 /breakin）
         │       └─ 不动游标，记 outcome=kept / none           status = pending（下一边界照常注入）
         │
-        ├── 用户在对话框发 `/interrupt 内容`（UserPromptSubmit，被拦下，不进模型）
+        ├── 用户在对话框发 `/breakin 内容`（UserPromptSubmit，被拦下，不进模型）
         │       └─ add_interjection(内容, source="slash", sid=stdin.session_id) → 整条 prompt block
         │                                                  status = pending（下一步边界照常投递）
         │
-        ├── 用户跑 `interject clear` / `/interrupt clear`（void_pending）
+        ├── 用户跑 `interject clear` / `/breakin clear`（void_pending）
         │       └─ 当前会话可认领的 pending 写入 voided        status = voided（显式清除）
         │
         ├── 用户在弹窗点「待消费」行的正文（popup.on_recycle，pending）
@@ -188,7 +190,7 @@ CLI 侧对应 `interject daemon start|stop|status`、`interject popup`（daemon 
 关键语义：
 
 - **消费即投递**：先写游标、再输出 JSON，宁可极端情况下丢一条（进程在两步之间被杀），也不重复注入。重复注入会让模型把同一句插话当成两条矛盾指令。
-- **插话按会话隔离**：新对话不显示旧对话历史，旧会话消费过的条目不会被新会话重新注入。普通对话消息与 `/interrupt` 写入都不清除 pending；排队的插话在当前或下一个回合边界照常投递。
+- **插话按会话隔离**：新对话不显示旧对话历史，旧会话消费过的条目不会被新会话重新注入。普通对话消息与 `/breakin` 写入都不清除 pending；排队的插话在当前或下一个回合边界照常投递。
 - **未消费回填即移走，已消费回填只复制文本**：`pending` 行点正文回填时同时写 `deleted` 和 `voided`，列表立即移除该行，任何会话都不再注入原 id；`consumed` 与 `voided` 行点正文只把完整原文放进输入框，`cursor.json` 不变，原行以删除线灰显继续留在列表里，需要移除时点 `×`。弹窗的手动删除（`pending` 回填与任何状态的 `×`）都是全局的，历史 `inbox.jsonl` 保留。回填后回车生成新 id 的新插话，原 id 不会复活。已注入模型的历史无法撤回，只能发新插话纠正。
 - **游标按会话隔离**：A 会话消费过的条目不会进 B；未归属条目由第一次投递它的 hook 认领（见 §2）。
 
@@ -230,7 +232,7 @@ CLI 侧对应 `interject daemon start|stop|status`、`interject popup`（daemon 
 ## 8. 已知限制与取舍
 
 - **用户手动点停止**（interrupted / cancelled）：引擎会丢弃 `Stop` hook 的 block，插话留在队列里，等该会话下一次工具调用或回合边界再投递。
-- **`/interrupt` 依赖 UserPromptSubmit 拦截**：它拦的是已提交的 prompt，打断不了流式生成；空闲时发 `/interrupt` 没有回合可注入，插话留在队列等下一边界（不会因普通消息丢失）。桌面端运行中能否在输入框发送未经自动化端到端验证（hook 侧协议已在 5.13.2 包里核实并用管道实测）；若 UI 把运行中发的消息排队到回合结束才提交，应改用热键 / `interject add`。
+- **`/breakin` 依赖 UserPromptSubmit 拦截**：它拦的是已提交的 prompt，打断不了流式生成；空闲时发 `/breakin` 没有回合可注入，插话留在队列等下一边界（不会因普通消息丢失）。桌面端运行中能否在输入框发送未经自动化端到端验证（hook 侧协议已在 5.13.2 包里核实并用管道实测）；若 UI 把运行中发的消息排队到回合结束才提交，应改用热键 / `interject add`。
 - **整个回合不调用工具**：插话只能等下一次边界；用户发普通消息也不会清掉它。
 - **子代理**不消费、也不接收插话（见 §3 子代理隔离）。后台子代理跑的步骤不会被插话纠正；纠正发生在主会话的下一步。
 - **每次 hook 是一个新 python 进程**：用 `-S` 跳过 site 加速，实测经 Git Bash 约 209–253 ms（中位 217 ms），空闲后首次最高约 0.5 s。这笔开销加到每个工具调用上；不需要时可在 `settings.json` 里删掉 `hooks.PostToolUse` 或卸载。

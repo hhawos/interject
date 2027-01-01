@@ -1,6 +1,6 @@
 # WorkBuddy 适配器
 
-把 interject 接到 WorkBuddy 桌面端：用 `~/.workbuddy/settings.json` 的 `hooks` 字段在回合边界投递插话，并把 `skills/interrupt/SKILL.md` 安装成 WorkBuddy 技能（`~/.workbuddy/skills/interrupt/SKILL.md`）。
+把 interject 接到 WorkBuddy 桌面端：用 `~/.workbuddy/settings.json` 的 `hooks` 字段在回合边界投递插话，并把 `skills/breakin/SKILL.md` 安装成 WorkBuddy 技能（`~/.workbuddy/skills/breakin/SKILL.md`）。
 
 实测环境：WorkBuddy 桌面版 5.13.2（Windows）。更早版本或别的平台没验证过，见文末「限制」。
 
@@ -38,7 +38,7 @@ adapters/workbuddy/
   widget.log    守护与弹窗日志（ready / pressed / shown / submit / hide / ignore）
   daemon.pid    热键守护进程号（守护存活期间存在）
   widget.pid    弹窗或守护进程号（弹窗/守护存活期间存在）
-~/.workbuddy/skills/interrupt/SKILL.md   模型侧「插话协议」
+~/.workbuddy/skills/breakin/SKILL.md   模型侧「插话协议」
 ```
 
 ## 安装
@@ -157,23 +157,25 @@ rem Windows
 - `clear`：把当前会话可认领的待消费插话标为作废（历史保留）。
 - `status`：当前会话待消费数、每会话未消费数、热键配置、守护与弹窗是否在跑（互斥量 + pid）、`widget.log` 尾部 3 行、`events.log` 最后 10 行。
 
-## 对话框命令 `/interrupt`
+## 对话框命令 `/breakin`
 
-在 WorkBuddy 对话框直接发送 `/interrupt 别用方案B，改走A`，不用切窗口按热键：
+> 曾用名 `/interrupt`，已让位给宿主自己的同名命令，hook 对 `/interrupt` 开头的 prompt 一律不拦、按普通 prompt 处理。
+
+在 WorkBuddy 对话框直接发送 `/breakin 别用方案B，改走A`，不用切窗口按热键：
 
 | 输入 | 结果（`UserPromptSubmit` hook 输出） | 是否进模型 |
 | --- | --- | --- |
-| `/interrupt 内容` | 写一条插话（`source="slash"`）进 `inbox.jsonl`；`{"decision":"block","reason":"已写入插话（id=…）…"}` | 否，整条 prompt 被拦下 |
-| `/interrupt`（空，或只有空白） | `{"decision":"block","reason":"插话待消费 N 条。\n用法…"}` | 否 |
-| `/interrupt list` | `block`，reason 列出待消费条目与 id | 否 |
-| `/interrupt clear` | `block`，把当前会话可认领的待消费作废，reason 报清掉几条 | 否 |
+| `/breakin 内容` | 写一条插话（`source="slash"`）进 `inbox.jsonl`；`{"decision":"block","reason":"已写入插话（id=…）…"}` | 否，整条 prompt 被拦下 |
+| `/breakin`（空，或只有空白） | `{"decision":"block","reason":"插话待消费 N 条。\n用法…"}` | 否 |
+| `/breakin list` | `block`，reason 列出待消费条目与 id | 否 |
+| `/breakin clear` | `block`，把当前会话可认领的待消费作废，reason 报清掉几条 | 否 |
 | 其它任意 prompt | 无输出（记 `outcome=kept`，pending 原样保留） | 是，正常对话 |
 
 - 写插话**不会**作废已有待消费插话（用户不是在发新消息）；之后下一个边界（`PreToolUse` / `PostToolUse` / `Stop`）照常投递，注入文本里 `source="slash"`。
-- 内容两端成对的引号（`"…"`、`'…'`、`“…”`）会去掉；引号包起来的 `"list"` / `"clear"` 当正文，不当子命令。支持多行。`/interruptx`、`/interrupt-other`、句中出现 `/interrupt` 都按普通 prompt 处理。
+- 内容两端成对的引号（`"…"`、`'…'`、`“…”`）会去掉；引号包起来的 `"list"` / `"clear"` 当正文，不当子命令。支持多行。`/breakinx`、`/breakin-other`、句中出现 `/breakin` 都按普通 prompt 处理。
 - 拦截协议出处：WorkBuddy 5.13.2 `resources/app.asar.unpacked/cli/dist/codebuddy-lite-wb.mjs` 的 `parseHookOutput`（`"block"===t.decision` → `allowed=false, blocking=true, message=t.reason`）与 `executeUserPromptSubmitHooks`（`!c.allowed` 抛 `UserPromptSubmit` 阻断，引擎记一条 `hookStatus:"blocked"` 消息到会话并当作正常结束，不调模型）。
-- 同名技能：已安装的 `interrupt` 技能与命令同名。实测引擎（`handleSkillSlashCommand`）会先把 `/interrupt 内容` 展开成「技能正文 + `<command-message>interrupt</command-message> <command-name>/interrupt</command-name> <command-args>内容</command-args>`」再触发 `UserPromptSubmit`。hook 同时认原始形态和展开形态：只要 prompt 里有 `<command-name>/interrupt</command-name>`，就取 `<command-args>` 作为内容并 `block` 整条，技能正文不会进模型。`events.log` 里该字段记为 `form=skill`（原始形态 `form=raw`）。
-- 已知限制（如实）：hook 端协议与输出已在包内代码核实、并用管道实测；桌面端「回合运行中输入框能否发送」取决于 WorkBuddy UI（有的版本运行中会把消息排队到回合结束才提交），那一步没有自动化端到端验证。如果发送被排队，`/interrupt` 会在排队消息真正提交时才写收件箱（那时本回合多半已结束），此时改用热键 / `interject add`。
+- 同名技能：已安装的 `breakin` 技能与命令同名。实测引擎（`handleSkillSlashCommand`）会先把 `/breakin 内容` 展开成「技能正文 + `<command-message>breakin</command-message> <command-name>/breakin</command-name> <command-args>内容</command-args>`」再触发 `UserPromptSubmit`。hook 同时认原始形态和展开形态：只要 prompt 里有 `<command-name>/breakin</command-name>`，就取 `<command-args>` 作为内容并 `block` 整条，技能正文不会进模型。`events.log` 里该字段记为 `form=skill`（原始形态 `form=raw`）。
+- 已知限制（如实）：hook 端协议与输出已在包内代码核实、并用管道实测；桌面端「回合运行中输入框能否发送」取决于 WorkBuddy UI（有的版本运行中会把消息排队到回合结束才提交），那一步没有自动化端到端验证。如果发送被排队，`/breakin` 会在排队消息真正提交时才写收件箱（那时本回合多半已结束），此时改用热键 / `interject add`。
 
 ## Hook 行为（`~/.workbuddy/settings.json` → `hooks`）
 
@@ -182,7 +184,7 @@ rem Windows
 | `PreToolUse` | `*` | `{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"<插话全文+指令>"}}` | 前移 |
 | `PostToolUse` | `*` | `{"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":"<插话全文+指令>"}}` | 前移 |
 | `Stop` | 无 | `{"decision":"block","reason":"<插话全文+指令>"}` | 前移 |
-| `UserPromptSubmit` | 无 | prompt 是 `/interrupt …`（原始或技能展开形态）→ `{"decision":"block","reason":"…"}`，按子命令写收件箱 / 报状态 / 列表 / 清空；否则无输出，记 `outcome=kept` 或 `none` 并带上 pending 条数，**绝不作废** | 不移动 |
+| `UserPromptSubmit` | 无 | prompt 是 `/breakin …`（原始或技能展开形态）→ `{"decision":"block","reason":"…"}`，按子命令写收件箱 / 报状态 / 列表 / 清空；否则无输出，记 `outcome=kept` 或 `none` 并带上 pending 条数，**绝不作废** | 不移动 |
 | `SessionStart` | 无 | 无输出；由 `start_hotkey_daemon.py` 幂等拉起热键守护 | 不移动 |
 
 - 无插话时：无输出、退出码 0。
@@ -195,7 +197,7 @@ rem Windows
 
 ## 数据文件
 
-- `events.log` 里每次 hook 调用一行 `hook.fired`：`hook_event`、`session_id`、`tool`、`outcome`（`deny` / `inject` / `block` / `kept` / `none` / `skip_subagent` / `slash_add` / `slash_status` / `slash_list` / `slash_clear`）、`count`、`ids`（`/interrupt` 写插话时 `form` 为 `raw` 或 `skill`）。>512 KB 轮转为 `events.log.1`。
+- `events.log` 里每次 hook 调用一行 `hook.fired`：`hook_event`、`session_id`、`tool`、`outcome`（`deny` / `inject` / `block` / `kept` / `none` / `skip_subagent` / `slash_add` / `slash_status` / `slash_list` / `slash_clear`）、`count`、`ids`（`/breakin` 写插话时 `form` 为 `raw` 或 `skill`）。>512 KB 轮转为 `events.log.1`。
 - `widget.log`：守护事件 `hotkey.daemon.start`、`hotkey.daemon.ready`、`hotkey.daemon.already_running`、`hotkey.daemon.register_failed`、`hotkey.daemon.launcher.*`、`hotkey.pressed`、`hotkey.ignored`、`popup.shown`、`popup.hide`、`hotkey.daemon.exit`；弹窗事件 `popup.start`、`popup.ui.init`、`popup.list.init`、`popup.list.render`、`popup.delete`（含 `added`）、`popup.delete.click`（含 `added`）、`popup.recycle`（含 `id`、`status`、`chars`、`removed`）、`popup.submit`、`popup.cancel`、`popup.exit`（含 `reason`）、`popup.already_running`、`popup.tk.missing`。守护/弹窗存活期间存在 `daemon.pid` 与 `widget.pid`。
 - `install.log`：每次安装 / 卸载结果。
 
@@ -206,15 +208,15 @@ rem Windows
 3. 重启 WorkBuddy，新会话触发 `SessionStart`，`widget.log` 出现 `hotkey.daemon.ready`；新开一个任务让它至少调用一次工具（例如「用 Bash 跑 `echo hi`」）。
 4. 打开 `~/.workbuddy/interrupt/events.log`，应看到 `{"event": "hook.fired", "hook_event": "PreToolUse", ..., "outcome": "none"}`，说明 hook 已被引擎调用。
 5. 在 WorkBuddy 前台按 `Ctrl+Alt+I` 输入一句明显改变方向的话（例如「停，改用一个 Python 脚本重新做」），或 `interject add "..."`；`widget.log` 记 `hotkey.pressed` → `popup.shown`，下一条 `hook.fired` 的 `outcome` 应为 `deny`（工具前）或 `block`（收尾时），模型回复中应出现一句话复述新方向。Enter 后守护仍存活（`interject daemon status`）。
-6. 对话框命令：直接发送 `/interrupt 别用方案B，改走A`。对话里应出现一条被拦下的提示（含 `id=…，待消费 N 条`）而不是模型回复；`interject list` 能看到 `PENDING` 且 `source=slash`，`events.log` 记 `outcome=slash_add`。再发 `/interrupt` 看状态与用法。
+6. 对话框命令：直接发送 `/breakin 别用方案B，改走A`。对话里应出现一条被拦下的提示（含 `id=…，待消费 N 条`）而不是模型回复；`interject list` 能看到 `PENDING` 且 `source=slash`，`events.log` 记 `outcome=slash_add`。再发 `/breakin` 看状态与用法。
 
 ## 限制（如实）
 
 - **不能打断正在流式生成的 thinking / 文本**。WorkBuddy 桌面端没有「运行中往对话框插话」的能力，插话只在边界生效：下一个工具调用前、一次工具返回后、回合结束前。
 - 如果 agent 整个回合不调用任何工具并且已经结束，插话留在收件箱，等该会话下一次工具调用或结束边界才注入；在对话框里发普通消息**不会**清掉它（`UserPromptSubmit` 记 `outcome=kept`）。
-- `/interrupt` 与热键、CLI 走同一条收件箱与边界：它拦下的是「提交后」的 prompt，不能打断正在流式生成 thinking / 文本；空闲时写入的插话没有回合可注入，会留在收件箱等下一个边界。桌面端运行中能否在输入框发送 `/interrupt` 没有自动化端到端验证（见上一节「已知限制」）。
+- `/breakin` 与热键、CLI 走同一条收件箱与边界：它拦下的是「提交后」的 prompt，不能打断正在流式生成 thinking / 文本；空闲时写入的插话没有回合可注入，会留在收件箱等下一个边界。桌面端运行中能否在输入框发送 `/breakin` 没有自动化端到端验证（见上一节「已知限制」）。
 - `Stop` hook 只在正常完成（`stopReason=completed`）时能把回合拉回来继续；用户手动点停止（interrupted / cancelled）时引擎会丢弃 `Stop` block，这时插话留在队列里，下次该会话工具调用时注入。
-- 弹窗点「待消费」行正文回填、点 `×`（三种状态都适用）与显式 `clear`（`/interrupt clear` / `interject clear`）会清除待消费插话；这些手动删除都是全局的（从列表移除并写 `deleted` 与 `voided`）。已消费 / 已作废行点正文只回填、不删除，`cursor.json` 不变，划掉的历史行继续留在列表里，可用 `×` 移除。回填后回车写入的是新 id 的新插话，原条目不会复活。
+- 弹窗点「待消费」行正文回填、点 `×`（三种状态都适用）与显式 `clear`（`/breakin clear` / `interject clear`）会清除待消费插话；这些手动删除都是全局的（从列表移除并写 `deleted` 与 `voided`）。已消费 / 已作废行点正文只回填、不删除，`cursor.json` 不变，划掉的历史行继续留在列表里，可用 `×` 移除。回填后回车写入的是新 id 的新插话，原条目不会复活。
 - 回填和删除只改本地 `inbox.jsonl` / `cursor.json`，已经注入模型的历史无法撤回；想纠正已经发给模型的插话，只能回填改写后再发一条新插话。
 - 子代理不消费也不接收插话（见上）。
 - hook 每次调用是一个新 python 进程：经 Git Bash 实测 8 次为 209–253 ms（中位 217 ms），空闲后第一次最高约 0.5 s，这笔开销加到每个工具调用上；不需要插话时可在 `settings.json` 里临时删掉 `hooks.PostToolUse` 降噪，或卸载。
@@ -229,7 +231,7 @@ rem Windows
 | `hook.fired` 有但 `outcome` 总是 `none` | 插话没写进去（`interject list`）；或插话的会话不是主会话（看 `skip_subagent`） |
 | 按热键没反应 | `interject daemon status` 看守护是否在跑；`widget.log` 尾部看 `hotkey.daemon.ready`（已待命）、`hotkey.ignored`（WorkBuddy 不在前台）、`hotkey.daemon.register_failed`（热键冲突）；`interject daemon start` 或重开会话；兜底用 `interject popup` / `interject add` |
 | 弹不起来 / 一按就没了 | `interject popup` 直接跑，看输出与 `widget.log` 的 `popup.tk.missing`、`popup.already_running`、`hotkey.daemon.launcher.*`；解释器缺 tkinter 时重装时换带 tkinter 的 python |
-| 模型收到插话却继续原方向 | 检查 `~/.workbuddy/skills/interrupt/SKILL.md` 是否存在；模型偶尔会忽略提示词，重新插一条更明确的 |
+| 模型收到插话却继续原方向 | 检查 `~/.workbuddy/skills/breakin/SKILL.md` 是否存在；模型偶尔会忽略提示词，重新插一条更明确的 |
 | `settings.json` 写失败 | 看 `~/.workbuddy/interrupt/install.log`；用 `settings.json.bak-interrupt-*` 恢复 |
 
 ## 卸载

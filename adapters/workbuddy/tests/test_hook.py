@@ -236,8 +236,8 @@ class TestUserPromptSubmit(HookTestBase):
         self.assertEqual(fired[-1]["outcome"], "none")
 
 
-class TestSlashInterrupt(HookTestBase):
-    """`/interrupt` typed in the WorkBuddy input box: UserPromptSubmit blocks the
+class TestSlashBreakin(HookTestBase):
+    """`/breakin` typed in the WorkBuddy input box: UserPromptSubmit blocks the
     prompt and writes the text into the inbox instead of talking to the model."""
 
     def inbox(self) -> list[dict]:
@@ -246,7 +246,7 @@ class TestSlashInterrupt(HookTestBase):
 
     def test_raw_prompt_writes_inbox_and_blocks(self):
         earlier = self.add("之前写的插话")
-        out = self.hook("UserPromptSubmit", prompt="/interrupt 别用方案B，改走A")
+        out = self.hook("UserPromptSubmit", prompt="/breakin 别用方案B，改走A")
         self.assertEqual(out["decision"], "block")
         self.assertIn("已写入插话", out["reason"])
         self.assertIn("没有作为对话发给模型", out["reason"])
@@ -270,10 +270,10 @@ class TestSlashInterrupt(HookTestBase):
         self.assertIn(entry["id"], self.state()["sessions"]["sess-A"]["consumed"])
 
     def test_expanded_skill_prompt(self):
-        # WorkBuddy 把 `/interrupt …` 当同名技能展开后再触发 UserPromptSubmit
+        # WorkBuddy 把 `/breakin …` 当同名技能展开后再触发 UserPromptSubmit
         prompt = (
-            "插话协议（interrupt）……\n"
-            "<command-message>interrupt</command-message> <command-name>/interrupt</command-name>"
+            "插话协议（breakin）……\n"
+            "<command-message>breakin</command-message> <command-name>/breakin</command-name>"
             " <command-args>改走方案A</command-args>"
         )
         out = self.hook("UserPromptSubmit", prompt=prompt)
@@ -288,7 +288,7 @@ class TestSlashInterrupt(HookTestBase):
 
     def test_expanded_without_args_is_status(self):
         prompt = (
-            "<command-message>interrupt</command-message> <command-name>/interrupt</command-name>"
+            "<command-message>breakin</command-message> <command-name>/breakin</command-name>"
         )
         out = self.hook("UserPromptSubmit", prompt=prompt)
         self.assertEqual(out["decision"], "block")
@@ -297,36 +297,36 @@ class TestSlashInterrupt(HookTestBase):
         self.assertEqual(self.inbox(), [])
 
     def test_quotes_are_unwrapped_but_inner_quotes_kept(self):
-        out = self.hook("UserPromptSubmit", prompt='/interrupt "别改测试文件，\'单引号\'也保留"')
+        out = self.hook("UserPromptSubmit", prompt='/breakin "别改测试文件，\'单引号\'也保留"')
         self.assertEqual(out["decision"], "block")
         self.assertEqual(self.inbox()[-1]["text"], "别改测试文件，'单引号'也保留")
-        self.hook("UserPromptSubmit", prompt="/interrupt “中文引号包住的一句”")
+        self.hook("UserPromptSubmit", prompt="/breakin “中文引号包住的一句”")
         self.assertEqual(self.inbox()[-1]["text"], "中文引号包住的一句")
 
     def test_quoted_subcommand_is_text(self):
-        out = self.hook("UserPromptSubmit", prompt='/interrupt "clear"')
+        out = self.hook("UserPromptSubmit", prompt='/breakin "clear"')
         self.assertEqual(out["decision"], "block")
         self.assertIn("已写入插话", out["reason"])
         self.assertEqual(self.inbox()[-1]["text"], "clear")
         self.assertEqual(self.state()["voided"], [])
 
     def test_multiline(self):
-        self.hook("UserPromptSubmit", prompt="/interrupt 第一行\n第二行")
+        self.hook("UserPromptSubmit", prompt="/breakin 第一行\n第二行")
         self.assertEqual(self.inbox()[-1]["text"], "第一行\n第二行")
         self.hook("UserPromptSubmit", prompt=(
-            "<command-name>/interrupt</command-name> <command-args>甲\n乙</command-args>"))
+            "<command-name>/breakin</command-name> <command-args>甲\n乙</command-args>"))
         self.assertEqual(self.inbox()[-1]["text"], "甲\n乙")
 
     def test_empty_args_returns_status_and_usage(self):
         self.add("已有的插话")
-        out = self.hook("UserPromptSubmit", prompt="/interrupt")
+        out = self.hook("UserPromptSubmit", prompt="/breakin")
         self.assertEqual(out["decision"], "block")
         self.assertIn("待消费 1 条", out["reason"])
         self.assertIn("用法", out["reason"])
-        self.assertIn("/interrupt list", out["reason"])
+        self.assertIn("/breakin list", out["reason"])
         self.assertEqual(len(self.inbox()), 1)
         self.assertEqual(self.state()["voided"], [])
-        out2 = self.hook("UserPromptSubmit", prompt="   /interrupt   \n")
+        out2 = self.hook("UserPromptSubmit", prompt="   /breakin   \n")
         self.assertEqual(out2["decision"], "block")
         self.assertIn("待消费 1 条", out2["reason"])
         fired = [e for e in self.events() if e.get("event") == "hook.fired"]
@@ -334,24 +334,24 @@ class TestSlashInterrupt(HookTestBase):
 
     def test_list_and_clear(self):
         e = self.add("列给我看")
-        out = self.hook("UserPromptSubmit", prompt="/interrupt list")
+        out = self.hook("UserPromptSubmit", prompt="/breakin list")
         self.assertEqual(out["decision"], "block")
         self.assertIn(e["id"], out["reason"])
         self.assertIn("列给我看", out["reason"])
-        out = self.hook("UserPromptSubmit", prompt="/interrupt CLEAR")
+        out = self.hook("UserPromptSubmit", prompt="/breakin CLEAR")
         self.assertEqual(out["decision"], "block")
         self.assertIn("已清空 1 条", out["reason"])
         self.assertEqual(self.state()["voided"], [e["id"]])
-        out = self.hook("UserPromptSubmit", prompt="/interrupt list")
+        out = self.hook("UserPromptSubmit", prompt="/breakin list")
         self.assertIn("没有待消费插话", out["reason"])
 
     def test_user_query_wrapper(self):
-        out = self.hook("UserPromptSubmit", prompt="<channel>x</channel><user_query>/interrupt 包在标签里</user_query>")
+        out = self.hook("UserPromptSubmit", prompt="<channel>x</channel><user_query>/breakin 包在标签里</user_query>")
         self.assertEqual(out["decision"], "block")
         self.assertEqual(self.inbox()[-1]["text"], "包在标签里")
 
     def test_plain_prompts_never_void_and_never_block(self):
-        for prompt in ("/interruptx 不是命令", "/interrupt-other hi", "先别动，我跟你说 /interrupt 怎么用", "正常一句话", ""):
+        for prompt in ("/breakinx 不是命令", "/breakin-other hi", "先别动，我跟你说 /breakin 怎么用", "正常一句话", ""):
             e = self.add("排队插话")
             out = self.hook("UserPromptSubmit", prompt=prompt)
             self.assertIsNone(out, f"prompt={prompt!r}")
@@ -361,12 +361,25 @@ class TestSlashInterrupt(HookTestBase):
         nxt = self.hook("PostToolUse", tool_name="Bash")
         self.assertEqual(nxt["hookSpecificOutput"]["additionalContext"].count("<user-interjection"), 5)
 
+    def test_interrupt_belongs_to_host_and_passes_through(self):
+        # `/interrupt` 已让位给宿主自己的命令：任何以它开头的 prompt 都不再被拦
+        for prompt in ("/interrupt 原命令", "/interrupt list", "/interrupt"):
+            e = self.add("排队插话")
+            out = self.hook("UserPromptSubmit", prompt=prompt)
+            self.assertIsNone(out, f"prompt={prompt!r}")
+            self.assertEqual(self.state()["voided"], [], f"prompt={prompt!r}")
+            self.assertIn(e["id"], [m["id"] for m in self.inbox()])
+        fired = [x for x in self.events() if x.get("event") == "hook.fired"]
+        self.assertEqual([x["outcome"] for x in fired[-3:]], ["kept", "kept", "kept"])
+        nxt = self.hook("PostToolUse", tool_name="Bash")
+        self.assertEqual(nxt["hookSpecificOutput"]["additionalContext"].count("<user-interjection"), 3)
+
 
 class TestSessionScoping(HookTestBase):
     """Interjections belong to one session; other sessions never see them."""
 
     def slash(self, text: str, sid: str):
-        return self.hook("UserPromptSubmit", prompt=f"/interrupt {text}", session_id=sid)
+        return self.hook("UserPromptSubmit", prompt=f"/breakin {text}", session_id=sid)
 
     def test_two_sessions_are_invisible_to_each_other(self):
         self.slash("只给 A", "sess-A")
@@ -402,16 +415,16 @@ class TestSessionScoping(HookTestBase):
 
     def test_slash_status_list_and_clear_are_per_session(self):
         self.slash("A 的插话", "sess-A")
-        status_b = self.hook("UserPromptSubmit", prompt="/interrupt", session_id="sess-B")
+        status_b = self.hook("UserPromptSubmit", prompt="/breakin", session_id="sess-B")
         self.assertIn("待消费 0 条", status_b["reason"])
-        list_b = self.hook("UserPromptSubmit", prompt="/interrupt list", session_id="sess-B")
+        list_b = self.hook("UserPromptSubmit", prompt="/breakin list", session_id="sess-B")
         self.assertIn("没有待消费插话", list_b["reason"])
-        clear_b = self.hook("UserPromptSubmit", prompt="/interrupt clear", session_id="sess-B")
+        clear_b = self.hook("UserPromptSubmit", prompt="/breakin clear", session_id="sess-B")
         self.assertIn("已清空 0 条", clear_b["reason"])
         self.assertEqual(self.state()["voided"], [])
-        status_a = self.hook("UserPromptSubmit", prompt="/interrupt", session_id="sess-A")
+        status_a = self.hook("UserPromptSubmit", prompt="/breakin", session_id="sess-A")
         self.assertIn("待消费 1 条", status_a["reason"])
-        clear_a = self.hook("UserPromptSubmit", prompt="/interrupt clear", session_id="sess-A")
+        clear_a = self.hook("UserPromptSubmit", prompt="/breakin clear", session_id="sess-A")
         self.assertIn("已清空 1 条", clear_a["reason"])
         self.assertEqual(self.state()["voided"], [self.inbox_rows()[0]["id"]])
 
