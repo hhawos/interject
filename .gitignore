@@ -24,9 +24,8 @@ state.lock
 settings.json.bak*
 
 # Machine-specific files rendered by install.py (live in ~/.workbuddy, not in git)
-adapters/workbuddy/bin/interject.cmd
-adapters/workbuddy/bin/interject
-adapters/workbuddy/widget/start_widget.vbs
+bin/interject
+widget/start_widget.vbs
 
 # OS / editors
 .DS_Store
