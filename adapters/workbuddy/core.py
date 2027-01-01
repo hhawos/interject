@@ -22,6 +22,9 @@ INBOX = "inbox.jsonl"
 STATE = "cursor.json"
 CONFIG = "config.json"
 EVENTS = "events.log"
+WIDGET_PID = "widget.pid"
+POPUP_MARKER = "hotkey_popup.pyw"
+POPUP_MUTEX_PREFIX = "Local\\interject_popup_"
 MAX_INBOX = 1000
 MAX_EVENT_BYTES = 512 * 1024
 MAX_KEEP_IDS = 800
@@ -372,8 +375,205 @@ def pid_alive(pid: int) -> bool:
         return False
 
 
-def read_pid(name: str) -> int:
+def read_pid(name: str = WIDGET_PID) -> int:
     try:
         return int((data_dir() / name).read_text(encoding="utf-8").strip())
     except (OSError, ValueError):
         return 0
+
+
+def write_pid(name: str = WIDGET_PID, pid: int | None = None) -> None:
+    _atomic_write(data_dir() / name, str(os.getpid() if pid is None else pid))
+
+
+def clear_pid(name: str = WIDGET_PID, pid: int | None = None) -> bool:
+    """Delete the pid file. With `pid`, only while the file still holds that pid."""
+    if pid is not None and read_pid(name) != pid:
+        return False
+    try:
+        (data_dir() / name).unlink()
+        return True
+    except OSError:
+        return False
+
+
+def live_pid(name: str = WIDGET_PID) -> int:
+    """Recorded pid if that process is alive, else 0 (missing or stale pid file)."""
+    pid = read_pid(name)
+    return pid if pid > 0 and pid_alive(pid) else 0
+
+
+def kill_pid(pid: int, wait: float = 0.4) -> bool:
+    """Terminate a process. True when it is gone afterwards."""
+    if pid <= 0 or pid == os.getpid():
+        return False
+    if os.name != "nt":
+        import signal
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            return not pid_alive(pid)
+    else:
+        try:
+            import ctypes
+            PROCESS_TERMINATE = 0x0001
+            h = ctypes.windll.kernel32.OpenProcess(PROCESS_TERMINATE, False, pid)
+            if not h:
+                return not pid_alive(pid)
+            try:
+                ctypes.windll.kernel32.TerminateProcess(h, 0)
+            finally:
+                ctypes.windll.kernel32.CloseHandle(h)
+        except Exception:
+            return False
+    deadline = time.monotonic() + wait
+    while time.monotonic() < deadline:
+        if not pid_alive(pid):
+            return True
+        time.sleep(0.02)
+    return not pid_alive(pid)
+
+
+def find_pids(marker: str) -> list[int]:
+    """Windows only, best effort: pids of python processes whose command line contains `marker`."""
+    if os.name != "nt" or not marker:
+        return []
+    import subprocess
+    ps = (
+        "Get-CimInstance Win32_Process -Filter \"Name like 'python%'\" "
+        "| Select-Object ProcessId,CommandLine | ConvertTo-Json -Compress"
+    )
+    try:
+        r = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", ps],
+            capture_output=True, timeout=10, text=True, errors="replace",
+            creationflags=0x08000000,  # CREATE_NO_WINDOW
+        )
+    except Exception:
+        return []
+    try:
+        data = json.loads((r.stdout or "").strip() or "[]")
+    except ValueError:
+        return []
+    if isinstance(data, dict):
+        data = [data]
+    out: list[int] = []
+    for row in data if isinstance(data, list) else []:
+        if not isinstance(row, dict):
+            continue
+        cmd = row.get("CommandLine") or ""
+        try:
+            pid = int(row.get("ProcessId") or 0)
+        except (TypeError, ValueError):
+            continue
+        if pid > 0 and marker.lower() in str(cmd).replace("\\", "/").lower():
+            out.append(pid)
+    return out
+
+
+def popup_script_path() -> Path:
+    return app_dir() / "widget" / POPUP_MARKER
+
+
+def process_image(pid: int) -> str:
+    """Executable path of a running process (Windows; '' when unknown)."""
+    if pid <= 0 or os.name != "nt":
+        return ""
+    try:
+        import ctypes
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        h = ctypes.windll.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not h:
+            return ""
+        try:
+            buf = ctypes.create_unicode_buffer(1024)
+            size = ctypes.c_ulong(1024)
+            if ctypes.windll.kernel32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
+                return buf.value
+        finally:
+            ctypes.windll.kernel32.CloseHandle(h)
+    except Exception:
+        pass
+    return ""
+
+
+def stop_popup() -> list[int]:
+    """Terminate a running popup of this installation (pid file first, then command-line match).
+
+    Idempotent: returns the pids that were terminated, empty when nothing was running.
+    The pid-file entry is only trusted when that pid is still a python process; the
+    command-line scan only matches this app dir's hotkey_popup.pyw.
+    """
+    targets: list[int] = []
+    pid = live_pid(WIDGET_PID)
+    if pid and (os.name != "nt" or Path(process_image(pid)).name.lower().startswith("python")):
+        targets.append(pid)
+    marker = str(popup_script_path()).replace("\\", "/")
+    for p in find_pids(marker):
+        if p not in targets and p != os.getpid():
+            targets.append(p)
+    killed = [p for p in targets if kill_pid(p)]
+    if not live_pid(WIDGET_PID):
+        clear_pid(WIDGET_PID)
+    return killed
+
+
+# ----------------------------------------------------------------- popup single instance
+
+def popup_mutex_name() -> str:
+    """Named Win32 mutex shared by the popup and the CLI, scoped to the data dir."""
+    import hashlib
+    tag = hashlib.sha1(str(data_dir()).lower().encode("utf-8")).hexdigest()[:12]
+    return POPUP_MUTEX_PREFIX + tag
+
+
+def acquire_popup_mutex() -> int | None:
+    """Hold the single-instance mutex for this process' lifetime.
+
+    Returns the handle, or None when another popup already holds it. On non-Windows
+    there is no popup, so 0 is returned (caller never closes it).
+    """
+    if os.name != "nt":
+        return 0
+    try:
+        import ctypes
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        ctypes.set_last_error(0)
+        h = k.CreateMutexW(None, False, popup_mutex_name())
+        err = ctypes.get_last_error()
+        if not h:
+            return 0
+        if err == 183:  # ERROR_ALREADY_EXISTS
+            k.CloseHandle(h)
+            return None
+        return int(h)
+    except Exception:
+        return 0
+
+
+def release_popup_mutex(handle: int | None) -> None:
+    if os.name != "nt" or not handle:
+        return
+    try:
+        import ctypes
+        ctypes.WinDLL("kernel32").CloseHandle(ctypes.c_void_p(handle))
+    except Exception:
+        pass
+
+
+def popup_running() -> bool:
+    """True when a popup process currently holds the single-instance mutex."""
+    if os.name != "nt":
+        return False
+    try:
+        import ctypes
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        ctypes.set_last_error(0)
+        h = k.CreateMutexW(None, False, popup_mutex_name())
+        err = ctypes.get_last_error()
+        if not h:
+            return bool(live_pid(WIDGET_PID))
+        k.CloseHandle(h)
+        return err == 183
+    except Exception:
+        return bool(live_pid(WIDGET_PID))

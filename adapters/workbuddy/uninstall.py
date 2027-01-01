@@ -4,50 +4,46 @@
     python uninstall.py [--purge]
 
 Removes: our hook entries from ~/.workbuddy/settings.json (backed up first),
-~/.workbuddy/interrupt/app/, ~/.workbuddy/skills/interrupt/, the Windows Startup
-launcher, and stops a running hotkey widget. Keeps user data
-(inbox.jsonl, cursor.json, config.json, events.log) unless --purge.
+~/.workbuddy/interrupt/app/, ~/.workbuddy/skills/interrupt/, the Windows Start
+Menu shortcut (Interject 插话.lnk) plus leftovers of the old resident design
+(Startup\\Interrupt Hotkey.vbs, the InterjectWidget scheduled task), and stops
+any running popup. Keeps user data (inbox.jsonl, cursor.json, config.json,
+events.log, widget.log) unless --purge.
 Data dir follows INTERJECT_HOME when set (same resolution as core.data_dir()).
 """
 from __future__ import annotations
 
 import argparse
 import json
-import os
-import shutil
-import signal
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import install as ins  # noqa: E402
 
+core = ins._core
 
-def kill_widget() -> str:
-    pid_file = ins.data_root() / "widget.pid"
+
+def stop_popup() -> str:
+    """Kill a running popup (pid file + command-line match). Idempotent."""
     try:
-        pid = int(pid_file.read_text(encoding="utf-8").strip())
-    except (OSError, ValueError):
-        return "小窗未运行"
-    if not ins.data_root().exists():
-        return "小窗未运行"
-    if not ins.is_windows():
-        try:
-            os.kill(pid, signal.SIGTERM)
-            return f"已结束小窗进程 {pid}"
-        except OSError:
-            return f"小窗进程 {pid} 不存在"
-    try:
-        import ctypes
-        PROCESS_TERMINATE = 0x0001
-        h = ctypes.windll.kernel32.OpenProcess(PROCESS_TERMINATE, False, pid)
-        if not h:
-            return f"小窗进程 {pid} 不存在"
-        ok = ctypes.windll.kernel32.TerminateProcess(h, 0)
-        ctypes.windll.kernel32.CloseHandle(h)
-        return f"已结束小窗进程 {pid}" if ok else f"结束小窗进程 {pid} 失败"
+        killed = core.stop_popup()
     except Exception as e:  # noqa: BLE001
-        return f"结束小窗进程失败: {e}"
+        return f"关闭弹窗失败: {type(e).__name__}: {e}"
+    if not killed:
+        return "没有正在运行的插话弹窗"
+    return "已关闭插话弹窗 pid=" + ", ".join(str(x) for x in killed)
+
+
+def remove_shortcut() -> str:
+    p = ins.shortcut_path()
+    if not p.exists():
+        return "开始菜单快捷方式: 无"
+    try:
+        p.unlink()
+        return f"开始菜单快捷方式: 已删除 {p}"
+    except OSError as e:
+        return f"开始菜单快捷方式: 删除失败 {e}"
 
 
 def unpatch_settings() -> dict:
@@ -80,6 +76,7 @@ def unpatch_settings() -> dict:
 def rmtree(path: Path) -> str:
     if not path.exists():
         return f"{path} 不存在"
+    import shutil
     shutil.rmtree(path)
     return f"已删除 {path}"
 
@@ -90,21 +87,19 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     try:
-        widget_msg = kill_widget()
+        widget_msg = stop_popup()
         res = unpatch_settings()
         app_msg = rmtree(ins.app_dir())
         skill_msg = rmtree(ins.skill_target())
-        startup_msg = "未创建开机启动项"
+        legacy = [remove_shortcut()]
         if ins.is_windows():
-            startup = ins.startup_dir() / ins.startup_marker_name()
-            if startup.exists():
-                startup.unlink()
-                startup_msg = f"已删除 {startup}"
+            legacy.append(ins.remove_legacy_startup())
+            legacy.append(ins.remove_legacy_task())
         purge_msg = ""
         if args.purge:
             purge_msg = rmtree(ins.data_root())
         else:
-            for leftover in ("widget.pid",):
+            for leftover in (core.WIDGET_PID,):
                 try:
                     (ins.data_root() / leftover).unlink()
                 except OSError:
@@ -121,7 +116,8 @@ def main(argv: list[str] | None = None) -> int:
         print("  settings: 没有发现需要移除的 hook 条目")
     print("  " + app_msg)
     print("  " + skill_msg)
-    print("  " + startup_msg)
+    for msg in legacy:
+        print("  " + msg)
     if args.purge:
         print("  " + purge_msg)
     else:

@@ -16,7 +16,7 @@
 
 ## 2. 数据模型
 
-数据目录：`~/.workbuddy/interrupt`（环境变量 `INTERJECT_HOME` 可覆盖；`core.data_dir()` 是唯一解析点，hook、CLI、小窗、安装器共用）。
+数据目录：`~/.workbuddy/interrupt`（环境变量 `INTERJECT_HOME` 可覆盖；`core.data_dir()` 是唯一解析点，hook、CLI、弹窗、安装器共用）。
 
 ### inbox.jsonl
 
@@ -61,10 +61,21 @@
 | --- | --- |
 | `config.json` | `{"hotkey": "ctrl+alt+i"}`；可加 `"main_agent_types": [...]` 覆盖主会话 agent 名单 |
 | `events.log` | hook / CLI 审计日志，每行一个 JSON；超过 512 KB 轮转为 `events.log.1` |
-| `widget.log` | 热键小窗日志（仅 Windows） |
+| `widget.log` | 弹窗日志（仅 Windows）：`popup.start` / `popup.submit` / `popup.cancel` / `popup.exit` / `popup.already_running` |
 | `install.log` | 安装 / 卸载结果 |
 | `state.lock` | 跨进程互斥用的锁文件（见 §6） |
-| `widget.pid` | 小窗进程号 |
+| `widget.pid` | 弹窗进程号，只在该弹窗开着时存在；退出时由它自己删除 |
+
+### 输入通道：没有常驻进程
+
+热键入口是开始菜单快捷方式 `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Interject 插话.lnk` 的「快捷键」属性（默认 `CTRL+ALT+I`）。Explorer 负责注册这个热键，**不需要任何守护进程**：按下才启动一次 `wscript.exe start_widget.vbs` → `pythonw.exe hotkey_popup.pyw`。弹窗是纯一次性进程：
+
+1. 抢命名互斥量 `Local\interject_popup_<数据目录 sha1 前 12 位>`，拿不到说明已有弹窗开着 → 记 `popup.already_running`、尝试把已有窗口置前、退出码 0；
+2. 写 `widget.pid`（自己的 pid），显示置顶输入框（居中偏下、自动聚焦、显示待消费条数）；
+3. `Enter` → `add_interjection(text, source="hotkey")` 写 `inbox.jsonl` → 销毁窗口 → 退出；`Esc` → 不写，退出；空白回车不写、窗口留着；
+4. `finally`：删自己的 `widget.pid`、关互斥量、记 `popup.exit`。进程结束即全部释放，崩溃也不会留下锁或 pid 残骸。
+
+因此系统里没有常驻进程、没有开机自启项、没有计划任务。CLI 侧对应 `interject popup`（脱离 shell 起一次，立刻返回；已开着则提示并返回 0）与 `interject stop`（按 `widget.pid` 加命令行匹配结束弹窗，幂等）。stale pid（文件里的进程已死）不阻塞启动：单实例判定只看互斥量，`stop` 也只在那个 pid 仍是存活的 python 进程时才动手。
 
 ## 3. 投递协议（WorkBuddy hooks）
 
@@ -110,8 +121,8 @@
 ## 4. 生命周期
 
 ```
-用户按热键 / 跑 CLI
-        │  add_interjection(text, source)
+用户按热键（或 interject popup）/ 跑 CLI
+        │  add_interjection(text, source)   ← 弹窗回车后立即退出
         ▼
    inbox.jsonl 追加一条  ──────────────►  status = pending
         │
@@ -149,7 +160,7 @@
 
 ## 6. 并发
 
-热键小窗、CLI、多个会话的 hook 是不同进程，同时读写同一批文件。
+弹窗（只在开着的那一两秒）、CLI、多个会话的 hook 是不同进程，同时读写同一批文件。
 
 - 互斥：`state.lock` 用 `O_CREAT|O_EXCL` 独占创建，写 pid；超过 5s 视为陈旧锁并删除；等待 `timeout`（hook 0.5s、`void_pending` 1.0s）后仍拿不到锁就**无锁继续**——不让 hook 因为锁而卡住工具调用。
 - 原子写：`cursor.json`、裁剪后的 `inbox.jsonl` 一律写临时文件 + `fsync` + `os.replace`。
@@ -174,7 +185,7 @@
 - **整个回合不调用工具**：插话只能等下一次边界；若用户直接发新消息则被作废。
 - **子代理**不消费、也不接收插话（见 §3 子代理隔离）。后台子代理跑的步骤不会被插话纠正；纠正发生在主会话的下一步。
 - **每次 hook 是一个新 python 进程**：用 `-S` 跳过 site 加速，实测经 Git Bash 约 209–253 ms（中位 217 ms），空闲后首次最高约 0.5 s。这笔开销加到每个工具调用上；不需要时可在 `settings.json` 里删掉 `hooks.PostToolUse` 或卸载。
-- **热键小窗仅 Windows**：tkinter + Win32 `RegisterHotKey`。非 Windows 或没有 tkinter 时安装器降级为纯 CLI，不报错。热键被占用（err 1409）时小窗写日志后退出，CLI 照常可用。
+- **弹窗仅 Windows，且无常驻进程**：tkinter 窗口 + 一次性进程，热键由开始菜单快捷方式的 Hotkey 属性提供（Explorer 注册），不用 `RegisterHotKey`，没有守护线程。非 Windows 或没有 tkinter 时安装器降级为纯 CLI，不报错；`interject popup` 在非 Windows 明确报错并返回非 0。单开靠命名互斥量，见 §2「输入通道」。
 - **说明文档是提示，不是强制**：模型偶尔会忽略注入文本（SKILL.md 说了「立刻停」也一样）。这是概率问题，缓解手段是反复插话或给更明确的指令。
 - **作废是全局的**：见 §4。
 

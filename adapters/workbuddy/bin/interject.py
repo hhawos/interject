@@ -3,19 +3,26 @@
 
 Usage:
   interject add "文本"     写入一条插话（也可以 echo 文本 | interject add）
+  interject popup          打开一次性插话窗口（仅 Windows；无参数时默认走这条）
+  interject stop           关掉当前开着的插话窗口（幂等）
   interject list           列出收件箱与待消费状态
   interject clear          清空所有待消费插话（历史保留为已作废）
-  interject status         待消费数、热键配置、小窗状态、events.log 尾部
+  interject status         待消费数、热键配置、弹窗进程、events.log 尾部
 """
 from __future__ import annotations
 
+import shutil
+import subprocess
 import sys
-import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # app/ dir -> core.py
 
 import core  # noqa: E402
+
+DETACHED_PROCESS = 0x00000008
+CREATE_NEW_PROCESS_GROUP = 0x00000200
+CREATE_NO_WINDOW = 0x08000000
 
 
 def _out(text: str = "") -> None:
@@ -61,6 +68,64 @@ def cmd_add(args: list[str]) -> int:
     return 0
 
 
+def popup_script() -> Path:
+    return Path(__file__).resolve().parents[1] / "widget" / "hotkey_popup.pyw"
+
+
+def popup_python() -> str:
+    """pythonw.exe next to the running interpreter, so launching leaves no console."""
+    exe = Path(sys.executable)
+    if exe.name.lower() == "pythonw.exe":
+        return str(exe)
+    w = exe.with_name("pythonw.exe")
+    if w.is_file():
+        return str(w)
+    return shutil.which("pythonw") or str(exe)
+
+
+def launch_popup() -> subprocess.Popen:
+    """Start the popup detached: the caller returns at once and nothing stays attached to it."""
+    script = popup_script()
+    if not script.is_file():
+        raise FileNotFoundError(f"缺少 {script}（请重跑 install.py）")
+    flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
+    return subprocess.Popen(
+        [popup_python(), str(script)],
+        creationflags=flags,
+        close_fds=True,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def cmd_popup(_args: list[str], platform_name: str | None = None) -> int:
+    plat = platform_name or sys.platform
+    if not plat.startswith("win"):
+        _out("interject popup 仅支持 Windows；其他平台请用: interject add \"要插话的内容\"")
+        return 3
+    if core.popup_running():
+        _out("插话窗口已经打开（不会重复启动）")
+        return 0
+    try:
+        p = launch_popup()
+    except Exception as e:  # noqa: BLE001
+        _out(f"启动插话窗口失败: {type(e).__name__}: {e}")
+        return 1
+    core.log_event({"event": "cli.popup", "pid": p.pid})
+    _out(f"已打开插话窗口 pid={p.pid}（回车发送后窗口自行退出）")
+    return 0
+
+
+def cmd_stop(_args: list[str]) -> int:
+    killed = core.stop_popup()
+    if killed:
+        _out("已关闭插话窗口 pid=" + ", ".join(str(x) for x in killed))
+    else:
+        _out("没有正在运行的插话窗口")
+    return 0
+
+
 def cmd_list(_args: list[str]) -> int:
     st = core.load_state()
     inbox = core.load_inbox()
@@ -95,6 +160,14 @@ def cmd_clear(_args: list[str]) -> int:
     return 0
 
 
+def _tail_widget_log(n: int = 3) -> list[str]:
+    try:
+        lines = (core.data_dir() / "widget.log").read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    return [ln for ln in lines if ln.strip()][-n:]
+
+
 def cmd_status(_args: list[str]) -> int:
     d = core.data_dir()
     st = core.load_state()
@@ -109,9 +182,18 @@ def cmd_status(_args: list[str]) -> int:
         for sid, rec in sorted(sessions.items(), key=lambda kv: kv[1].get("updated", 0), reverse=True)[:5]:
             mine = [m for m in pref(sid, st, inbox)]
             _out(f"  会话 {sid}: 已消费 {len(rec.get('consumed', []))} 条，未消费 {len(mine)} 条")
-    pid = core.read_pid("widget.pid")
-    alive = core.pid_alive(pid) if pid else False
-    _out(f"热键: {cfg['hotkey']}；小窗进程: {pid if pid else '未运行'}{'（存活）' if alive else ''}")
+    running = core.popup_running()
+    pid = core.live_pid(core.WIDGET_PID)
+    _out(f"热键: {cfg['hotkey']}（开始菜单快捷方式属性，改 config.json 后重跑 install.py）")
+    if running:
+        _out(f"插话窗口: 运行中 pid={pid or '未知'}")
+    else:
+        _out("插话窗口: 未运行（interject popup 或按热键打开）")
+    wtail = _tail_widget_log(3)
+    if wtail:
+        _out(f"widget.log 尾部 {len(wtail)} 行:")
+        for ln in wtail:
+            _out("  " + (ln if len(ln) <= 160 else ln[:160] + "…"))
     tail = core.read_events(10)
     _out(f"events.log 尾部 {len(tail)} 行:")
     for ev in tail:
@@ -133,20 +215,28 @@ def pref(sid: str, st: dict, inbox: list[dict]) -> list[dict]:
 USAGE = """interject - 给正在运行的 WorkBuddy agent 插话
 
   interject add "文本"   写入一条插话
+  interject popup        打开一次性插话窗口（仅 Windows；无参数时默认走这条）
+  interject stop         关掉当前开着的插话窗口
   interject list         列出收件箱与状态
   interject clear        清空待消费插话
-  interject status       待消费数 / 热键 / 小窗 / events.log 尾部
+  interject status       待消费数 / 热键 / 弹窗进程 / events.log 尾部
 """
 
 
 def main(argv: list[str]) -> int:
     _setup_stdout()
-    if len(argv) < 2 or argv[1] in ("-h", "--help", "help"):
+    if len(argv) < 2:
+        return cmd_popup([])
+    if argv[1] in ("-h", "--help", "help"):
         _out(USAGE)
-        return 0 if len(argv) >= 2 else 2
+        return 0
     cmd, rest = argv[1], argv[2:]
     if cmd == "add":
         return cmd_add(rest)
+    if cmd == "popup":
+        return cmd_popup(rest)
+    if cmd == "stop":
+        return cmd_stop(rest)
     if cmd == "list":
         return cmd_list(rest)
     if cmd == "clear":

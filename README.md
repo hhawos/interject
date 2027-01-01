@@ -4,6 +4,8 @@
 
 按一个热键（默认 `Ctrl+Alt+I`），或者跑一条命令，写下「别改测试文件，只改源码」。正在跑的任务在下一个回合边界收到这句话，当作你的最新最高优先级指示：停下原方向、一句话复述、重新规划、继续。
 
+**无常驻进程，即发即用。** 热键是开始菜单快捷方式自带的快捷键属性（Explorer 负责注册），按下才起一个一次性输入框：回车把话写进收件箱，进程立刻退出；Esc 直接退出。没有后台守护、不开机自启、不在 WorkBuddy 里留下结束不了的后台任务。每次触发的都是独立的一次性进程。
+
 > **先说清楚它能做什么、不能做什么**
 >
 > - 光装一份 `SKILL.md` **做不到**运行中插话。本工具靠宿主提供的 hooks 在回合边界把插话注入模型上下文；`skills/interrupt/SKILL.md` 只定义模型收到之后怎么做。
@@ -20,17 +22,17 @@ skills/interrupt/SKILL.md                模型侧「插话协议」：识别 <u
 adapters/workbuddy/                      WorkBuddy 适配器（Windows / macOS / Linux）
   install.py  uninstall.py  core.py
   hooks/interject_hook.py                hook 进程：按事件名分发 deny / additionalContext / block / void
-  bin/interject.py                       CLI：add / list / clear / status
-  widget/hotkey_popup.pyw                全局热键小窗（仅 Windows，tkinter + ctypes，无第三方依赖）
-  templates/                             interject.cmd / start_widget.vbs / 开机启动 vbs 模板
-  tests/test_hook.py  tests/test_install.py
+  bin/interject.py                       CLI：add / popup / stop / list / clear / status
+  widget/hotkey_popup.pyw                一次性弹窗（仅 Windows，tkinter + ctypes，无第三方依赖，无常驻）
+  templates/                             interject.cmd / start_widget.vbs 模板
+  tests/test_hook.py  tests/test_install.py  tests/test_popup.py
   README.md                              适配器细节、验证步骤、故障排查
 ```
 
 ## 原理（一图流）
 
 ```
-  你 ──(热键小窗 / interject add)──►  inbox.jsonl   ~/.workbuddy/interrupt/
+  你 ──(热键弹窗 / interject popup / interject add)──►  inbox.jsonl   ~/.workbuddy/interrupt/
                                           │
        WorkBuddy 在每个边界触发 hooks ◄────┘
          PreToolUse        有未投递插话 → deny，理由=插话原文+指令（该工具调用被拦，模型必须重规划）
@@ -52,8 +54,8 @@ adapters/workbuddy/                      WorkBuddy 适配器（Windows / macOS /
 
 ```bash
 git clone <你的仓库地址> interject && cd interject
-python adapters/workbuddy/install.py              # 写入 hooks + 技能 + 运行时
-python adapters/workbuddy/install.py --autostart  # 可选（仅 Windows）：登录时自动启动热键小窗
+python adapters/workbuddy/install.py              # 写入 hooks + 技能 + 运行时 + （Windows）热键快捷方式
+python adapters/workbuddy/install.py --hotkey ctrl+alt+j   # 可选：换热键（默认 Ctrl+Alt+I）
 ```
 
 然后：
@@ -61,33 +63,40 @@ python adapters/workbuddy/install.py --autostart  # 可选（仅 Windows）：�
 1. 完全退出 WorkBuddy（托盘退出）再重新打开。
 2. 新开一个任务，让它至少调用一次工具（例如「用 Bash 跑 `echo hi`」）。
 3. 看 `~/.workbuddy/interrupt/events.log`：出现 `{"event": "hook.fired", "hook_event": "PreToolUse", ..., "outcome": "none"}` 说明 hook 已经在工作。
-4. 任务运行时按 `Ctrl+Alt+I`，输入一句明显改方向的话，回车。下一条 `hook.fired` 的 `outcome` 是 `deny`（工具调用前）或 `block`（收尾时），模型回复里应该先用一句话复述你的新指示。
+4. 任务运行时按 `Ctrl+Alt+I`（或跑 `interject popup`），输入一句明显改方向的话，回车。窗口随即关闭，`interject list` 能看到这条 `PENDING`。下一条 `hook.fired` 的 `outcome` 是 `deny`（工具调用前）或 `block`（收尾时），模型回复里应该先用一句话复述你的新指示。
 
 装了什么：
 
 | 位置 | 内容 |
 | --- | --- |
 | `~/.workbuddy/settings.json` | 合并进 4 条 hooks（`hooks` 键之外一个字节都不动；先备份为 `settings.json.bak-interrupt-<时间戳>`） |
-| `~/.workbuddy/interrupt/app/` | 运行时副本（core、hook、CLI、小窗） |
+| `~/.workbuddy/interrupt/app/` | 运行时副本（core、hook、CLI、弹窗） |
 | `~/.workbuddy/skills/interrupt/SKILL.md` | 模型侧插话协议 |
 | 数据文件 `~/.workbuddy/interrupt/` | `inbox.jsonl`、`cursor.json`、`config.json`、`events.log`（已存在的不覆盖） |
-| Windows Startup 文件夹（仅 `--autostart`） | `Interrupt Hotkey.vbs` |
+| 开始菜单 `Programs\Interject 插话.lnk`（仅 Windows，带 tkinter 的 Python） | 快捷方式属性里的 Hotkey = `CTRL+ALT+I`；按下只启动一次弹窗，不留常驻进程 |
 
-数据目录默认 `~/.workbuddy/interrupt`，可用环境变量 `INTERJECT_HOME` 覆盖；installer、hook、CLI、小窗共用同一套解析。
+安装器同时清理旧版常驻方案的残留：`Startup\Interrupt Hotkey.vbs`、计划任务 `InterjectWidget`、以及正在跑的旧弹窗进程。没有开机自启项。
+
+数据目录默认 `~/.workbuddy/interrupt`，可用环境变量 `INTERJECT_HOME` 覆盖；installer、hook、CLI、弹窗共用同一套解析。
 
 ## 热键与 CLI
 
-**热键小窗（仅 Windows，需要带 tkinter 的 Python）**
+**热键弹窗（仅 Windows，需要带 tkinter 的 Python）**
 
-- 启动：`wscript "%USERPROFILE%\.workbuddy\interrupt\app\widget\start_widget.vbs"`，或 `install.py --autostart` 随登录启动。
-- 按 `Ctrl+Alt+I` 弹出置顶输入框；`Enter` 发送并显示「已插话 ✓ 待消费 N 条」，`Esc` 取消。可连续写多条，按时间顺序一起注入。
-- 改热键：编辑 `~/.workbuddy/interrupt/config.json` 的 `"hotkey"`（如 `ctrl+alt+j`），重启小窗。
-- 热键被占用（err 1409）：小窗写 `widget.log` 后退出，不会崩；用 CLI。
+- **无常驻进程。** 全局热键由开始菜单快捷方式 `Interject 插话.lnk` 的「快捷键」属性提供，Explorer 自己注册，不需要任何守护进程。
+- 按 `Ctrl+Alt+I`：启动一次 `hotkey_popup.pyw`，屏幕中下方弹出置顶输入框，标题旁显示「待消费 N 条」。`Enter` 把文本写进 `inbox.jsonl`（`source="hotkey"`）后**进程立即退出**；`Esc` 直接退出不写；空白回车不写、窗口留着。
+- 也可以不等热键：`interject popup` 立刻脱离当前 shell 起一次弹窗并返回；`interject stop` 关掉当前开着的弹窗（幂等）。
+- 单实例：弹窗启动时抢一个命名互斥量，已有弹窗开着就记日志、尝试把它置前，然后自己直接退出，不会双开。进程退出时删掉自己的 `widget.pid`；残留的 stale pid 文件不阻塞下次启动。
+- 改热键：`python install.py --hotkey ctrl+alt+j`（会同时写回 `config.json`），或直接编辑 `~/.workbuddy/interrupt/config.json` 的 `"hotkey"` 后重跑 `install.py`。支持 `CTRL` / `ALT` / `SHIFT` + 字母 / 数字 / F1–F12，至少要有一个 CTRL 或 ALT（Windows 快捷方式热键的限制）。
+- 快捷方式丢了或热键没反应：重跑 `install.py`；热键被别的程序占用时改用 `interject popup` / `interject add`。
+- 隐藏启动脚本 `~/.workbuddy/interrupt/app/widget/start_widget.vbs`（快捷方式指向它）：用 `pythonw.exe` 隐藏起弹窗然后自己结束，无黑框。
 
 **CLI（全平台）**
 
 ```bat
 "%USERPROFILE%\.workbuddy\interrupt\app\bin\interject.cmd" add "别改测试文件，只改源码"
+"%USERPROFILE%\.workbuddy\interrupt\app\bin\interject.cmd" popup
+"%USERPROFILE%\.workbuddy\interrupt\app\bin\interject.cmd" stop
 "%USERPROFILE%\.workbuddy\interrupt\app\bin\interject.cmd" list
 "%USERPROFILE%\.workbuddy\interrupt\app\bin\interject.cmd" clear
 "%USERPROFILE%\.workbuddy\interrupt\app\bin\interject.cmd" status
@@ -95,9 +104,10 @@ python adapters/workbuddy/install.py --autostart  # 可选（仅 Windows）：�
 
 macOS / Linux 用 `~/.workbuddy/interrupt/app/bin/interject`，或任何平台都行：`python ~/.workbuddy/interrupt/app/bin/interject.py add "…"`。
 
-- `add`（无参数时读 stdin）、`list`（`PENDING` / `consumed` / `voided`）、`clear`（全部作废，历史保留）、`status`（待消费数、热键、小窗进程、`events.log` 尾部）。
+- `add`（无参数时读 stdin）、`popup`（无参数时默认走这条；脱离 shell 后立即返回，已开着则提示「已打开」返回 0）、`stop`、`list`（`PENDING` / `consumed` / `voided`）、`clear`（全部作废，历史保留）、`status`（待消费数、热键、弹窗是否在跑、`widget.log` 与 `events.log` 尾部）。
+- `popup` 仅 Windows；其它平台明确报错并返回非 0（用 `add`）。
 
-**平台降级**：热键小窗仅 Windows。macOS / Linux、或者 Windows 上找不到带 tkinter 的 Python 时，`install.py` 不报错，打印提示并降级为纯 CLI 模式；`--autostart` 也只在 Windows 生效。
+**平台降级**：热键弹窗仅 Windows。macOS / Linux、或者 Windows 上找不到带 tkinter 的 Python 时，`install.py` 不报错，打印提示并降级为纯 CLI 模式（不创建快捷方式）。`--autostart` / `--no-autostart` 已废弃，只为兼容旧脚本保留，只会打印废弃提示并照常清理旧残留。
 
 ## 限制（如实）
 
@@ -122,11 +132,11 @@ macOS / Linux 用 `~/.workbuddy/interrupt/app/bin/interject`，或任何平台�
 ## 卸载
 
 ```bash
-python adapters/workbuddy/uninstall.py          # 移除 hooks、技能、运行时、Startup 启动项；保留数据
+python adapters/workbuddy/uninstall.py          # 移除 hooks、技能、运行时、开始菜单快捷方式、旧残留；保留数据
 python adapters/workbuddy/uninstall.py --purge  # 连收件箱、游标、日志一起删
 ```
 
-卸载后重启 WorkBuddy 生效。想手工恢复 settings：把 `~/.workbuddy/settings.json.bak-interrupt-*` 覆盖回去。
+卸载会删掉开始菜单快捷方式、`Startup\Interrupt Hotkey.vbs`（若存在）、计划任务 `InterjectWidget`（若存在），并结束正在跑的弹窗。卸载后重启 WorkBuddy 生效。想手工恢复 settings：把 `~/.workbuddy/settings.json.bak-interrupt-*` 覆盖回去。
 
 ## 常见问题
 
@@ -137,7 +147,7 @@ python adapters/workbuddy/uninstall.py --purge  # 连收件箱、游标、日志
 插话没写进收件箱（`interject list` 看），或者写插话的会话不是主会话（日志里看 `skip_subagent`）。给主会话换了自定义 agent 名的话，在 `config.json` 加 `"main_agent_types": ["你的名字", "cli"]`。
 
 **Q：按热键没反应？**
-`interject status` 看「小窗进程」是否存活；看 `~/.workbuddy/interrupt/widget.log` 最后几行；热键被占用就改用 CLI。非 Windows 没有小窗。
+先确认快捷方式还在：`%APPDATA%\Microsoft\Windows\Start Menu\Programs\Interject 插话.lnk` 的「属性 → 快捷键」里是 `Ctrl+Alt+I`（重跑 `install.py` 会重建）。再直接跑 `interject popup` 看弹窗能不能起来、`interject status` 看弹窗状态与 `widget.log` 尾部。弹窗只在按下那一刻存在，平时查不到常驻进程是正常的。改用 `interject add "…"` 永远可用。
 
 **Q：模型收到了插话却继续原方向？**
 确认 `~/.workbuddy/skills/interrupt/SKILL.md` 存在（重跑 `install.py` 会写上）；再插一条更明确、更短的。
@@ -158,13 +168,13 @@ python adapters/workbuddy/uninstall.py --purge  # 连收件箱、游标、日志
 
 ## English (short)
 
-**interject** lets you cut into a running AI agent turn with a one-line correction. You write the correction through a global hotkey popup (Windows, `Ctrl+Alt+I`) or a tiny CLI; a host hook delivers it at the next turn boundary as a `<user-interjection>` message, and the bundled skill tells the model to stop, restate the new direction, replan and continue.
+**interject** lets you cut into a running AI agent turn with a one-line correction. You write the correction through a one-shot hotkey popup (Windows, `Ctrl+Alt+I`, started by a Start Menu shortcut's Hotkey property) or a tiny CLI; a host hook delivers it at the next turn boundary as a `<user-interjection>` message, and the bundled skill tells the model to stop, restate the new direction, replan and continue. No resident process: the popup starts on demand, writes the inbox on Enter and exits at once; there is no autostart and nothing lingers in the background.
 
 Honest scope:
 
 - A `SKILL.md` alone cannot do this. Delivery relies on host hooks (`PreToolUse` deny, `PostToolUse` additionalContext, `Stop` block, `UserPromptSubmit` void).
 - It cannot interrupt a streaming response or in-progress thinking. Injections take effect at tool boundaries or before the agent ends its turn.
-- Only the WorkBuddy desktop adapter (tested on 5.13.2, Windows) ships today. The hotkey widget is Windows-only; on other platforms or without tkinter, installation degrades gracefully to CLI-only.
+- Only the WorkBuddy desktop adapter (tested on 5.13.2, Windows) ships today. The popup is Windows-only; on other platforms or without tkinter, installation degrades gracefully to CLI-only.
 - Installing edits `~/.workbuddy/settings.json` (hooks key only, backed up first, fully reversible with `uninstall.py`).
 
 Install: `python adapters/workbuddy/install.py`, restart WorkBuddy, then use the hotkey or `interject add "..."`. Design notes: [`docs/DESIGN.md`](docs/DESIGN.md). Tests: `python -m unittest discover -s adapters/workbuddy/tests -v`.

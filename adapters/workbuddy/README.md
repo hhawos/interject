@@ -8,15 +8,16 @@
 
 ```
 adapters/workbuddy/
-  install.py                 幂等安装：拷贝运行时、装 skill、合并 settings.json hooks、--autostart
-  uninstall.py               卸载：移除 hooks / skill / 运行时（--purge 连数据一起删）
-  core.py                    收件箱、游标、事件日志（hook、CLI、小窗共用）
+  install.py                 幂等安装：拷贝运行时、装 skill、合并 settings.json hooks、建热键快捷方式、清旧残留
+  uninstall.py               卸载：移除 hooks / skill / 运行时 / 快捷方式 / 旧残留（--purge 连数据一起删）
+  core.py                    收件箱、游标、事件日志、pid 与弹窗单实例互斥（hook、CLI、弹窗共用）
   hooks/interject_hook.py    单进程 hook：按 stdin 的 hook_event_name 分发
-  bin/interject.py           CLI 实现（add / list / clear / status）
-  widget/hotkey_popup.pyw    全局热键小窗（仅 Windows；tkinter + ctypes RegisterHotKey，无第三方依赖）
-  templates/                 interject.cmd / start_widget.vbs / 开机启动 vbs（仅 Windows 使用）
+  bin/interject.py           CLI 实现（add / popup / stop / list / clear / status）
+  widget/hotkey_popup.pyw    一次性弹窗（仅 Windows；tkinter + ctypes，无第三方依赖，无常驻进程）
+  templates/                 interject.cmd / start_widget.vbs（仅 Windows 使用）
   tests/test_hook.py         hook、CLI、settings 合并的单元测试
-  tests/test_install.py      可移植层单测：hook 命令构造、路径解析、平台降级
+  tests/test_install.py      可移植层单测：hook 命令构造、路径解析、平台降级、快捷方式热键
+  tests/test_popup.py        弹窗单测：inbox 写入、空输入、pid 文件、单实例互斥、平台分支、真实进程
 ```
 
 安装后的布局（`~/.workbuddy/interrupt/`，可用 `INTERJECT_HOME` 覆盖）：
@@ -29,9 +30,10 @@ adapters/workbuddy/
   cursor.json   每会话已消费 id + 全局作废 id
   config.json   {"hotkey": "ctrl+alt+i"}
   events.log    hook / CLI 事件日志（hook.fired 为主）
-  widget.log    热键小窗日志
-  widget.pid    小窗进程号
+  widget.log    弹窗日志（启动 / 写入 / 退出 / 单实例拦截）
+  widget.pid    弹窗进程号（只在弹窗开着时存在）
 ~/.workbuddy/skills/interrupt/SKILL.md   模型侧「插话协议」
+%APPDATA%\Microsoft\Windows\Start Menu\Programs\Interject 插话.lnk   热键快捷方式（仅 Windows）
 ```
 
 ## 安装
@@ -39,15 +41,16 @@ adapters/workbuddy/
 在仓库根目录执行：
 
 ```bash
-python adapters/workbuddy/install.py               # 写入 hook + skill + 运行时
-python adapters/workbuddy/install.py --autostart   # Windows：另外写 Startup 启动项（开机自启小窗）
-python adapters/workbuddy/install.py --no-autostart  # Windows：删掉之前写的启动项
+python adapters/workbuddy/install.py                  # 写入 hook + skill + 运行时 + 热键快捷方式 + 清理旧残留
+python adapters/workbuddy/install.py --hotkey ctrl+alt+j   # 换热键（同时写回 config.json）
 ```
 
 - `install.py` 先把 `~/.workbuddy/settings.json` 备份为 `settings.json.bak-interrupt-<时间戳>`，再合并 4 条 hooks，只动 `hooks` 这一个键；写失败或写后 JSON 复验失败会回滚到原始字节。重复执行不会重复追加，也不会重复备份（内容已一致时直接跳过并打印「已是最新」）。
-- 数据目录与 hook、CLI、小窗共用同一套解析：默认 `~/.workbuddy/interrupt`，设了 `INTERJECT_HOME` 就用它。
+- **没有常驻进程、没有开机自启。** `--autostart` / `--no-autostart` 已废弃，只为兼容旧脚本保留：接受参数但只打印一行废弃提示，照常做旧残留清理。
+- 每次安装都会清理旧版常驻方案的残留（幂等）：`Startup\Interrupt Hotkey.vbs`、计划任务 `InterjectWidget`（存在才删）、正在跑的旧弹窗进程（按 `widget.pid` 与命令行匹配）。
+- 数据目录与 hook、CLI、弹窗共用同一套解析：默认 `~/.workbuddy/interrupt`，设了 `INTERJECT_HOME` 就用它。
 - WorkBuddy 在进程启动时读取 `settings.json`，所以装完建议完全退出 WorkBuddy（托盘退出）再重新打开。实测较新版本会在下一次工具调用时读到新 hooks，但重启最稳。如果退出时 WorkBuddy 把 `settings.json` 覆盖回去，重跑一次 `install.py`。
-- 安装器不会往仓库里写任何生成文件；所有渲染产物（`interject.cmd`、`start_widget.vbs`）都在 `~/.workbuddy/interrupt/app/` 下。
+- 安装器不会往仓库里写任何生成文件；所有渲染产物（`interject.cmd`、`start_widget.vbs`）都在 `~/.workbuddy/interrupt/app/` 下；快捷方式写在开始菜单。
 
 ### 运行时解释器怎么选
 
@@ -59,7 +62,7 @@ hook 命令里写的是安装时选中的解释器绝对路径，按顺序找：
 
 hook 只用标准库（在 3.13 上测试，按语法应兼容 Python 3.9+）。
 
-热键小窗额外要求解释器能 `import tkinter`（找不到就跳过小窗，见下）。在 Windows 上装好、给 WorkBuddy 用的 python 若没有 tkinter（部分打包版就是这样），在 PATH 里放一个带 tkinter 的 python，或把 `INTERJECT_PYTHON` 指向它，再运行安装器。
+热键弹窗额外要求解释器能 `import tkinter`（找不到就跳过弹窗，见下）。在 Windows 上装好、给 WorkBuddy 用的 python 若没有 tkinter（部分打包版就是这样），在 PATH 里放一个带 tkinter 的 python，或把 `INTERJECT_PYTHON` 指向它，再运行安装器。用哪个解释器跑 `install.py` 决定了 hook 与弹窗用哪个 python：想让弹窗可用，就用带 tkinter 的那个 python 跑安装器。
 
 写完 settings 后，hook 命令长这样（Git Bash，单引号转义，路径含空格也安全）：
 
@@ -69,34 +72,44 @@ P='C:/Program Files/Python312/python.exe'; [ -x "$P" ] || P=python; "$P" -S 'C:/
 
 ## 平台行为
 
-| 平台 | hooks + CLI | 热键小窗 | `--autostart` |
+| 平台 | hooks + CLI | 热键弹窗 | 开始菜单快捷方式 |
 | --- | --- | --- | --- |
-| Windows + 带 tkinter 的 python | 可用 | 可用 | 可用（写 Startup 的 `Interrupt Hotkey.vbs`） |
-| Windows，没有 tkinter | 可用 | 不可用，安装器打印提示并降级为纯 CLI | 跳过并提示 |
-| macOS / Linux | 可用（生成 POSIX 可执行包装器 `app/bin/interject`） | 不提供（`hotkey_popup.pyw` 直接退出并提示） | 跳过并提示 |
+| Windows + 带 tkinter 的 python | 可用 | 可用（一次性进程，无常驻） | 创建，Hotkey 属性 = 全局热键 |
+| Windows，没有 tkinter | 可用 | 不可用，安装器打印提示并降级为纯 CLI | 不创建 |
+| macOS / Linux | 可用（生成 POSIX 可执行包装器 `app/bin/interject`） | 不提供（`hotkey_popup.pyw` 直接退出并提示，`interject popup` 返回非 0） | 不创建 |
 
-降级不会让安装失败：小窗只是可选入口，CLI 与 hooks 仍然完整工作。
+降级不会让安装失败：弹窗只是可选入口，CLI 与 hooks 仍然完整工作。
 
 hook 引擎在 Windows 上用 Git Bash 执行命令（`bash.exe -c "<command>"`），macOS / Linux 假定同样走 POSIX shell。如果宿主版本改用别的 shell，请按 `install.py` 的 `build_hook_command` 调整后重跑。
 
-## 启动热键小窗（仅 Windows）
+## 热键弹窗（仅 Windows）：无常驻、即发即用
 
-```bat
-wscript "%USERPROFILE%\.workbuddy\interrupt\app\widget\start_widget.vbs"
+没有任何常驻进程。全局热键写进开始菜单快捷方式的「快捷键」属性（`Interject 插话.lnk`，由 Explorer 注册），按一下才启动一次 `hotkey_popup.pyw`。
+
+```
+快捷键按下
+  → wscript.exe "<app>\widget\start_widget.vbs"   （窗口样式 7，无黑框）
+  → start_widget.vbs: WshShell.Run pythonw.exe "<app>\widget\hotkey_popup.pyw", 0, False，随即结束
+  → hotkey_popup.pyw: 抢单实例互斥量 → 显示置顶输入框（居中偏下，自动聚焦，显示「待消费 N 条」）
+        Enter → core.add_interjection(text, source="hotkey") 写入 inbox.jsonl → 进程立即退出
+        Esc   → 不写，直接退出
 ```
 
-或双击该 `start_widget.vbs`（`pythonw.exe` 启动，无黑框）；开机自启见上面的 `--autostart`。
-
-小窗常驻后按 `Ctrl+Alt+I`：屏幕中下方出现输入框，底部提示「待消费 N 条」，`Enter` 写入收件箱并显示「已插话 ✓ 待消费 N 条」后约 0.9 秒收起，`Esc` 取消。可连续按热键写多条，按时间顺序一起注入。
-
-- 改热键：编辑 `~/.workbuddy/interrupt/config.json` 的 `"hotkey"`（如 `"ctrl+alt+j"`，支持 ctrl / alt / shift / win + 字母 / 数字 / F1–F24），结束旧小窗进程后重启。
-- 热键被别的程序占用：小窗不崩溃，`widget.log` 写 `hotkey.register.failed err=1409` 并注明回退 CLI，进程退出。改用 CLI 即可。
+- 单实例：`Local\interject_popup_<数据目录哈希>` 命名互斥量。已有弹窗开着时，新进程写一条 `popup.already_running` 到 `widget.log`、尝试把已有窗口置前，然后自己退出（退出码 0）；不会双开。
+- 退出时删掉自己的 `widget.pid`；stale pid 文件（进程已死）不阻塞下次启动，`stop` 只按仍存活的 python 进程处理它。
+- `interject popup`：脱离当前 shell 起一次弹窗（`DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW`，stdio 全接 NUL），命令立即返回；已有弹窗则提示「插话窗口已经打开」并返回 0。
+- `interject stop`：结束当前开着的弹窗（`widget.pid` + 命令行匹配本安装目录的 `hotkey_popup.pyw`），没有弹窗时也返回 0。
+- 改热键：`python install.py --hotkey ctrl+alt+j`（会写回 `config.json` 并重建快捷方式），或编辑 `~/.workbuddy/interrupt/config.json` 的 `"hotkey"` 后重跑 `install.py`。支持 `CTRL` / `ALT` / `SHIFT` + 字母 / 数字 / F1–F12，至少需要一个 CTRL 或 ALT；不合法时安装器报错退出。
+- 不开机自启：没有 Startup 项、没有计划任务、没有后台服务。热键被别的程序占用时该快捷键静默失效，用 `interject popup` / `interject add` 即可。
+- 也可以用 `wscript "%USERPROFILE%\.workbuddy\interrupt\app\widget\start_widget.vbs"` 直接起一次弹窗。
 
 ## CLI
 
 ```bat
 rem Windows
 "%USERPROFILE%\.workbuddy\interrupt\app\bin\interject.cmd" add "别改测试文件，只改源码"
+"%USERPROFILE%\.workbuddy\interrupt\app\bin\interject.cmd" popup
+"%USERPROFILE%\.workbuddy\interrupt\app\bin\interject.cmd" stop
 "%USERPROFILE%\.workbuddy\interrupt\app\bin\interject.cmd" list
 "%USERPROFILE%\.workbuddy\interrupt\app\bin\interject.cmd" clear
 "%USERPROFILE%\.workbuddy\interrupt\app\bin\interject.cmd" status
@@ -111,9 +124,11 @@ rem Windows
 任何平台都可以直接跑 `python ~/.workbuddy/interrupt/app/bin/interject.py <命令>`。
 
 - `add`：写入一条（source=cli）；不带参数时读 stdin（`echo 文本 | interject add`）。
+- `popup`：起一次弹窗后立即返回（仅 Windows；无参数运行 `interject` 时默认走这条）。非 Windows 明确报「仅 Windows」并返回非 0。
+- `stop`：关掉当前开着的弹窗，幂等。
 - `list`：每条标 `PENDING` / `consumed` / `voided`，末尾给待消费合计。
 - `clear`：把所有待消费插话标为作废（历史保留）。
-- `status`：待消费数、每会话未消费数、热键配置、小窗进程是否存活、`events.log` 最后 10 行。
+- `status`：待消费数、每会话未消费数、热键配置、弹窗是否在跑（互斥量 + pid）、`widget.log` 尾部 3 行、`events.log` 最后 10 行。
 
 ## Hook 行为（`~/.workbuddy/settings.json` → `hooks`）
 
@@ -135,7 +150,7 @@ rem Windows
 ## 数据文件
 
 - `events.log` 里每次 hook 调用一行 `hook.fired`：`hook_event`、`session_id`、`tool`、`outcome`（`deny` / `inject` / `block` / `void` / `none` / `skip_subagent`）、`count`、`ids`。>512 KB 轮转为 `events.log.1`。
-- `widget.log`：`hotkey.register.ok`、`hotkey.pressed`、`widget.interject`、`hotkey.register.failed` 等。
+- `widget.log`：弹窗事件 `popup.start`、`popup.submit`、`popup.cancel`、`popup.exit`（含 `reason`）、`popup.already_running`、`popup.tk.missing`。弹窗开着时才存在 `widget.pid`。
 - `install.log`：每次安装 / 卸载结果。
 
 ## 自己验证
@@ -163,15 +178,16 @@ rem Windows
 | --- | --- |
 | `events.log` 一直没有 `hook.fired` | 是否重启过 WorkBuddy；`settings.json` 里 `hooks` 是否还在（重跑 `install.py`）；WorkBuddy 日志（`~/.workbuddy/logs/`）里搜 `[HookExecutor] spawn` 或 `Hook` |
 | `hook.fired` 有但 `outcome` 总是 `none` | 插话没写进去（`interject list`）；或插话的会话不是主会话（看 `skip_subagent`） |
-| 按热键没反应 | 小窗进程在不在（`interject status` 看「小窗进程」）；`widget.log` 最后几行；热键被占用就改用 CLI |
+| 按热键没反应 | 快捷方式在不在（`%APPDATA%\Microsoft\Windows\Start Menu\Programs\Interject 插话.lnk`，属性里的「快捷键」应为 `Ctrl+Alt+I`，重跑 `install.py` 重建）；`interject popup` 能否起弹窗；`widget.log` 最后几行；`interject status` 看弹窗状态。弹窗平时不存在是正常的（无常驻） |
+| 弹不起来 / 一按就没了 | `interject popup` 直接跑，看输出与 `widget.log` 的 `popup.tk.missing`、`popup.already_running`；解释器缺 tkinter 时重装时换带 tkinter 的 python |
 | 模型收到插话却继续原方向 | 检查 `~/.workbuddy/skills/interrupt/SKILL.md` 是否存在；模型偶尔会忽略提示词，重新插一条更明确的 |
 | `settings.json` 写失败 | 看 `~/.workbuddy/interrupt/install.log`；用 `settings.json.bak-interrupt-*` 恢复 |
 
 ## 卸载
 
 ```bash
-python adapters/workbuddy/uninstall.py            # 移除 hooks、skill、运行时、Startup 启动项，保留数据
+python adapters/workbuddy/uninstall.py            # 移除 hooks、skill、运行时、开始菜单快捷方式、旧残留，保留数据
 python adapters/workbuddy/uninstall.py --purge    # 连数据一起删
 ```
 
-卸载后重启 WorkBuddy 生效。卸载不会动 `settings.json` 里别人的 hooks；数据目录同样遵循 `INTERJECT_HOME`。
+卸载会删掉开始菜单快捷方式、`Startup\Interrupt Hotkey.vbs`（若存在）、计划任务 `InterjectWidget`（若存在），并结束正在跑的弹窗。卸载后重启 WorkBuddy 生效。卸载不会动 `settings.json` 里别人的 hooks；数据目录同样遵循 `INTERJECT_HOME`。

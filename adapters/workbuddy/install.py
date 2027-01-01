@@ -1,24 +1,33 @@
 #!/usr/bin/env python
 """Install the interrupt adapter for WorkBuddy desktop.
 
-    python install.py [--autostart | --no-autostart]
+    python install.py [--hotkey ctrl+alt+j]
 
 Idempotent. What it does:
-  1. copies the runtime (core.py, hook, CLI, and on Windows the hotkey widget)
+  1. copies the runtime (core.py, hook, CLI, and on Windows the one-shot popup)
      to ~/.workbuddy/interrupt/app/ and creates the data files there
   2. copies skills/interrupt/SKILL.md to ~/.workbuddy/skills/interrupt/
   3. merges 4 hook entries (PreToolUse / PostToolUse / Stop / UserPromptSubmit)
      into ~/.workbuddy/settings.json, keeping every other key untouched.
      Backs the file up to settings.json.bak-interrupt-<timestamp> first and
      rolls back if the write or the JSON re-parse fails.
-  4. on Windows only: renders interject.cmd and, with --autostart, drops a .vbs
-     launcher into the user's Startup folder.
+  4. on Windows only: renders interject.cmd and start_widget.vbs, and creates a
+     Start Menu shortcut (Interject 插话.lnk) whose own Hotkey property is the
+     global hotkey. Explorer registers that hotkey, so no process has to stay
+     resident. Every press starts the popup once; it writes the interjection and
+     exits.
+  5. removes leftovers of the old resident design: Startup\\Interrupt Hotkey.vbs,
+     a scheduled task named InterjectWidget, and a running popup process.
+
+There is no autostart and no resident process. --autostart / --no-autostart are
+still accepted for old scripts, they only print a deprecation note and run the
+same cleanup.
 
 Platform notes:
   * Hooks and the CLI work on Windows (Git Bash), macOS and Linux as long as
     WorkBuddy runs hooks through a POSIX shell (it uses Git Bash on Windows).
-  * The global-hotkey popup needs Windows + a Python with tkinter. Without it
-    install still succeeds; only the CLI is available.
+  * The popup (hotkey or `interject popup`) needs Windows + a Python with
+    tkinter. Without it install still succeeds; only the CLI is available.
 
 Data dir: ~/.workbuddy/interrupt (override with INTERJECT_HOME).
 WorkBuddy reads ~/.workbuddy/settings.json at process start, so restart
@@ -29,9 +38,11 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from datetime import datetime
 from pathlib import Path
 
@@ -39,7 +50,10 @@ MARKER = "interject_hook.py"  # every hook command we write contains this
 HOOK_EVENTS = ("PreToolUse", "PostToolUse", "Stop", "UserPromptSubmit")
 HOOK_TIMEOUT_S = 10
 DEFAULT_HOTKEY = "ctrl+alt+i"
-VERSION = "1.0.0"
+SHORTCUT_NAME = "Interject 插话.lnk"
+LEGACY_TASK_NAME = "InterjectWidget"
+CREATE_NO_WINDOW = 0x08000000
+VERSION = "1.1.0"
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import core as _core  # noqa: E402
@@ -91,7 +105,19 @@ def startup_dir() -> Path:
     return base / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup"
 
 
+def programs_dir() -> Path:
+    """Start Menu\\Programs: Explorer registers hotkeys of shortcuts kept here."""
+    appdata = os.environ.get("APPDATA")
+    base = Path(appdata) if appdata else Path.home() / "AppData" / "Roaming"
+    return base / "Microsoft" / "Windows" / "Start Menu" / "Programs"
+
+
+def shortcut_path() -> Path:
+    return programs_dir() / SHORTCUT_NAME
+
+
 def startup_marker_name() -> str:
+    """Leftover of the old resident design (created by install.py --autostart <= 1.0)."""
     return "Interrupt Hotkey.vbs"
 
 
@@ -164,8 +190,183 @@ def pythonw_of(py: str) -> str:
 
 
 def widget_available(platform_name: str, tk_python: str | None) -> bool:
-    """The hotkey popup is Windows-only and needs a Python with tkinter."""
+    """The popup is Windows-only and needs a Python with tkinter."""
     return platform_name.startswith("win") and bool(tk_python)
+
+
+# ------------------------------------------------------------------ shortcut + hotkey
+
+def build_shortcut_hotkey(spec: str) -> str:
+    """'ctrl+alt+i' -> 'CTRL+ALT+I'. Pure. Raises ValueError when a .lnk cannot hold it.
+
+    The shell only accepts CTRL or ALT (plus optional SHIFT) and one main key:
+    a letter, a digit or F1-F12.
+    """
+    parts = [p.strip().lower() for p in (spec or "").replace(" ", "").split("+") if p.strip()]
+    mods: list[str] = []
+    key = ""
+    for p in parts:
+        if p in ("ctrl", "control"):
+            name = "CTRL"
+        elif p == "alt":
+            name = "ALT"
+        elif p == "shift":
+            name = "SHIFT"
+        elif len(p) == 1 and p.isascii() and p.isalnum():
+            key = p.upper()
+            continue
+        elif re.fullmatch(r"f([1-9]|1[0-2])", p):
+            key = p.upper()
+            continue
+        else:
+            raise ValueError(f"快捷方式热键不支持: {p!r}（支持 CTRL / ALT / SHIFT + 字母 / 数字 / F1-F12）")
+        if name not in mods:
+            mods.append(name)
+    if not key:
+        raise ValueError(f"热键 {spec!r} 缺少主键（字母 / 数字 / F1-F12）")
+    if not ({"CTRL", "ALT"} & set(mods)):
+        raise ValueError(f"热键 {spec!r} 至少需要 CTRL 或 ALT 之一（Windows 快捷方式热键的限制）")
+    ordered = [m for m in ("CTRL", "ALT", "SHIFT") if m in mods]
+    return "+".join(ordered + [key])
+
+
+def programs_shortcut_spec(wscript_exe: str, vbs: Path, app: Path, hotkey: str) -> dict:
+    """Pure: the properties written into the Start Menu .lnk."""
+    return {
+        "TargetPath": wscript_exe,
+        "Arguments": f'"{vbs}"',
+        "WorkingDirectory": str(app),
+        "WindowStyle": 7,  # start minimized; wscript itself shows nothing
+        "Hotkey": hotkey,  # already normalized, e.g. CTRL+ALT+I
+        "Description": "Interject 插话：打开一次性输入框，回车写入并退出",
+    }
+
+
+def _system32(name: str) -> str:
+    root = os.environ.get("SystemRoot") or r"C:\Windows"
+    p = Path(root) / "System32" / name
+    return str(p) if p.is_file() else name
+
+
+def _vbs_str(s) -> str:
+    return '"' + str(s).replace('"', '""') + '"'
+
+
+def create_shortcut(lnk: Path, spec: dict) -> Path:
+    """Write one .lnk through WScript.Shell (a throw-away VBS run by cscript)."""
+    lines = [
+        'Set sh = CreateObject("WScript.Shell")',
+        f"Set lnk = sh.CreateShortcut({_vbs_str(lnk)})",
+        f"lnk.TargetPath = {_vbs_str(spec['TargetPath'])}",
+        f"lnk.Arguments = {_vbs_str(spec['Arguments'])}",
+        f"lnk.WorkingDirectory = {_vbs_str(spec['WorkingDirectory'])}",
+        f"lnk.WindowStyle = {int(spec['WindowStyle'])}",
+        f"lnk.Description = {_vbs_str(spec.get('Description', ''))}",
+        f"lnk.Hotkey = {_vbs_str(spec['Hotkey'])}",
+        "lnk.Save",
+    ]
+    lnk.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix="interject-shortcut-", suffix=".vbs")
+    os.close(fd)
+    tmp_path = Path(tmp)
+    try:
+        tmp_path.write_text("\r\n".join(lines) + "\r\n", encoding="utf-16")
+        r = subprocess.run([_system32("cscript.exe"), "//nologo", str(tmp_path)],
+                           capture_output=True, timeout=30, creationflags=CREATE_NO_WINDOW)
+        if r.returncode != 0 or not lnk.exists():
+            out = (r.stdout + r.stderr).decode("mbcs", errors="replace").strip()
+            raise RuntimeError(f"创建快捷方式失败 rc={r.returncode}: {out or '未知错误'}")
+    finally:
+        try:
+            tmp_path.unlink()
+        except OSError:
+            pass
+    return lnk
+
+
+def save_hotkey(spec: str) -> None:
+    """Persist the hotkey in config.json, keeping every other key (e.g. main_agent_types)."""
+    p = data_root() / _core.CONFIG
+    try:
+        obj = json.loads(p.read_text(encoding="utf-8"))
+        if not isinstance(obj, dict):
+            obj = {}
+    except (OSError, ValueError):
+        obj = {}
+    obj["hotkey"] = spec
+    _core._atomic_write(p, json.dumps(obj, ensure_ascii=False, indent=2) + "\n")
+
+
+def resolve_hotkey(arg: str | None) -> str:
+    """Normalized shortcut hotkey: --hotkey wins, else config.json, else Ctrl+Alt+I."""
+    if arg:
+        return build_shortcut_hotkey(arg)
+    try:
+        return build_shortcut_hotkey(_core.load_config().get("hotkey", ""))
+    except ValueError:
+        return build_shortcut_hotkey(DEFAULT_HOTKEY)
+
+
+def install_shortcut(hotkey: str, info: dict) -> dict:
+    """Windows only: Start Menu shortcut whose Hotkey property is the global hotkey."""
+    if not is_windows():
+        return {"path": None, "hotkey": hotkey, "note": "跳过：仅 Windows 有开始菜单快捷方式热键"}
+    app = app_dir()
+    vbs = app / "widget" / "start_widget.vbs"
+    spec = programs_shortcut_spec(_system32("wscript.exe"), vbs, app, hotkey)
+    lnk = create_shortcut(shortcut_path(), spec)
+    return {"path": str(lnk), "hotkey": hotkey, "note": None}
+
+
+# ------------------------------------------------------------------ legacy cleanup
+
+def remove_legacy_startup() -> str:
+    """Delete the Startup launcher the old resident design installed (if any)."""
+    p = startup_dir() / startup_marker_name()
+    if not p.exists():
+        return "旧开机启动项: 无"
+    try:
+        p.unlink()
+        return f"旧开机启动项: 已删除 {p}"
+    except OSError as e:
+        return f"旧开机启动项: 删除失败 {e}"
+
+
+def remove_legacy_task() -> str:
+    """Best effort: unregister the InterjectWidget scheduled task older builds could create."""
+    if not is_windows():
+        return "旧计划任务: 跳过（仅 Windows）"
+    ps = (
+        f"$t = Get-ScheduledTask -TaskName '{LEGACY_TASK_NAME}' -ErrorAction SilentlyContinue; "
+        "if ($t) { $t | Unregister-ScheduledTask -Confirm:$false; 'removed' } else { 'absent' }"
+    )
+    try:
+        r = subprocess.run(
+            [_system32("WindowsPowerShell\\v1.0\\powershell.exe"), "-NoProfile", "-NonInteractive", "-Command", ps],
+            capture_output=True, timeout=25, text=True, errors="replace", creationflags=CREATE_NO_WINDOW)
+        out = (r.stdout or "").strip().lower()
+        if r.returncode == 0 and out.endswith("absent"):
+            return f"旧计划任务: {LEGACY_TASK_NAME} 不存在"
+        if r.returncode == 0 and "removed" in out:
+            return f"旧计划任务: 已删除 {LEGACY_TASK_NAME}"
+    except Exception:
+        pass
+    return f"旧计划任务: 无法检查 {LEGACY_TASK_NAME}（不存在则无影响）"
+
+
+def stop_legacy_widget() -> str:
+    """Terminate a running popup / old resident widget so nothing lingers."""
+    try:
+        killed = _core.stop_popup()
+    except Exception as e:  # noqa: BLE001
+        return f"旧小窗进程: 清理异常 {type(e).__name__}"
+    if killed:
+        return "旧小窗进程: 已结束 pid=" + ", ".join(str(x) for x in killed)
+    return "旧小窗进程: 无"
+
+
+def cleanup_legacy() -> list[str]:
+    return [remove_legacy_startup(), remove_legacy_task(), stop_legacy_widget()]
 
 
 # ------------------------------------------------------------------ hook command
@@ -415,48 +616,39 @@ def patch_settings(hook_cmd: str) -> dict:
     return {"changed": True, "backup": str(bak) if bak else None}
 
 
-def install_autostart() -> str | None:
-    """Windows only: drop a .vbs launcher into the user's Startup folder."""
-    if not is_windows():
-        return None
-    py_ui = find_python(need_tk=True)
-    if not py_ui:
-        return None
-    pyw_ui = pythonw_of(py_ui)
-    mapping = {"PYTHONW": pyw_ui, "APP": str(app_dir())}
-    text = render_text(repo_root() / "templates" / "startup_autostart.vbs.tmpl", mapping)
-    sd = startup_dir()
-    sd.mkdir(parents=True, exist_ok=True)
-    dst = sd / startup_marker_name()
-    dst.write_text(text, encoding="utf-8", newline="\n")
-    return str(dst)
-
-
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Install the WorkBuddy interrupt adapter")
-    ap.add_argument("--autostart", action="store_true", help="Windows: also start the hotkey widget at login")
-    ap.add_argument("--no-autostart", action="store_true", help="Windows: remove a previously created Startup launcher")
+    ap.add_argument("--hotkey", default=None,
+                    help="开始菜单快捷方式的热键，如 ctrl+alt+i（默认读 config.json，否则 Ctrl+Alt+I）")
+    ap.add_argument("--autostart", action="store_true",
+                    help="已废弃：interject 不再常驻 / 开机自启；保留仅为兼容旧脚本")
+    ap.add_argument("--no-autostart", action="store_true",
+                    help="已废弃：同 --autostart，只会清理旧的开机启动项")
     args = ap.parse_args(argv)
 
+    notes: list[str] = []
+    shortcut: dict = {"path": None, "hotkey": None}
     try:
+        if args.hotkey:
+            spec = build_shortcut_hotkey(args.hotkey)
+            save_hotkey(spec.lower())
         info = install_runtime()
         skill_dst = install_skill()
         cmd = build_hook_command(info["hook_python"], Path(info["hook_path"]))
         res = patch_settings(cmd)
-        auto = None
-        if args.autostart:
-            if not is_windows():
-                auto = "跳过：--autostart 仅在 Windows 生效（热键小窗仅 Windows 可用）"
-            elif not info["widget_ok"]:
-                auto = "跳过：没有找到带 tkinter 的 python，热键小窗不可用"
-            else:
-                got = install_autostart()
-                auto = got or "跳过：无法写入 Startup 启动项"
-        elif args.no_autostart and is_windows():
-            p = startup_dir() / startup_marker_name()
-            if p.exists():
-                p.unlink()
-                auto = f"removed {p}"
+        if args.autostart or args.no_autostart:
+            notes.append("--autostart 已废弃：不再常驻、不再开机自启；热键改由开始菜单快捷方式的属性提供")
+        notes.extend(cleanup_legacy())
+        if not is_windows():
+            notes.append("快捷方式热键: 跳过（仅 Windows）；请用 CLI: interject add \"...\"")
+        elif not info["widget_ok"]:
+            notes.append("快捷方式热键: 跳过（没有找到带 tkinter 的 python，弹窗不可用，CLI 仍可用）")
+        else:
+            hotkey = resolve_hotkey(args.hotkey)
+            try:
+                shortcut = install_shortcut(hotkey, info)
+            except Exception as e:  # noqa: BLE001
+                notes.append(f"快捷方式热键: 创建失败 {type(e).__name__}: {e}（可用 interject popup / interject add 代替）")
     except Exception as e:  # noqa: BLE001
         print(f"[install] 失败: {type(e).__name__}: {e}", file=sys.stderr)
         log_line({"event": "install.failed", "error": f"{type(e).__name__}: {e}"})
@@ -469,28 +661,33 @@ def main(argv: list[str] | None = None) -> int:
     print(f"  skill:       {skill_dst}")
     print(f"  hook python: {info['hook_python']}")
     if info["widget_ok"]:
-        print(f"  小窗 python: {info['widget_pythonw']} (tkinter ok)")
+        print(f"  弹窗 python: {info['widget_pythonw']} (tkinter ok，一次性进程，无常驻)")
     else:
-        print("  热键小窗:    不可用（仅 Windows + 带 tkinter 的 python 支持），已降级为纯 CLI 模式")
+        print("  插话弹窗:    不可用（仅 Windows + 带 tkinter 的 python 支持），已降级为纯 CLI 模式")
     if res["changed"]:
         print(f"  settings:    {settings_path()} 已合并 hooks（备份 {res['backup']}）")
     else:
         print(f"  settings:    {settings_path()} 里的 hooks 已是最新，未改写")
     print(f"  hook 命令:   {cmd}")
-    if auto:
-        print(f"  开机启动:    {auto}")
+    if shortcut.get("path"):
+        print(f"  热键:        {shortcut['hotkey']}（{shortcut['path']} 的快捷键属性）")
+    for n in notes:
+        print(f"  {n}")
     print()
     print("下一步:")
     print("  1. 建议完全退出 WorkBuddy（托盘退出）再重新打开；新任务一定使用新 hooks")
-    if info["widget_ok"]:
-        print(f"  2. 启动热键小窗: wscript \"{info['widget_vbs']}\"（隐藏窗口启动）或重跑 install.py --autostart")
-        print(f"  3. CLI: \"{app_dir() / 'bin' / 'interject.cmd'}\" status")
+    if shortcut.get("path"):
+        print(f"  2. 任意界面按 {shortcut['hotkey']}（或 interject popup）弹出输入框，回车写入即退出")
+    elif info["widget_ok"]:
+        print(f"  2. 弹窗未创建，可用 CLI 或 pythonw \"{app_dir() / 'widget' / 'hotkey_popup.pyw'}\"")
     else:
-        print(f"  2. CLI: \"{info['hook_python']}\" \"{app_dir() / 'bin' / 'interject.py'}\" status")
+        print(f"  2. CLI: \"{info['hook_python']}\" \"{app_dir() / 'bin' / 'interject.py'}\" add \"...\"")
+    print(f"  3. 状态: python \"{app_dir() / 'bin' / 'interject.py'}\" status")
     print(f"  4. 验证: 新开任务跑一个会用工具的任务，看 {data_root() / 'events.log'} 是否出现 hook.fired")
     log_line({"event": "install.ok", "version": VERSION, "changed": res["changed"], "backup": res["backup"],
               "hook_python": info["hook_python"], "widget_pythonw": info["widget_pythonw"],
-              "widget_ok": info["widget_ok"], "autostart": auto})
+              "widget_ok": info["widget_ok"], "shortcut": shortcut.get("path"),
+              "hotkey": shortcut.get("hotkey"), "notes": notes})
     return 0
 
 

@@ -1,7 +1,7 @@
 ---
 name: interrupt
 description: 用户在 Agent 思考或执行期间插话纠正方向时的最高优先级处理协议。当消息里出现 <user-interjection> 标签，或用户说「插话」「打断一下」「纠正方向」「你跑偏了」「别按 X 做」「停下，改成…」「先别改这个」「stop / wait, do Y instead」时，必须立刻停下原方向、一句话复述新指示、重新规划再继续，不许忽略或留到最后才提。也告诉用户怎么用热键与 CLI 插话。
-version: "1.0.0"
+version: "1.1.0"
 display_name: "插话协议"
 display_name_en: "Interrupt Protocol"
 description_zh: "运行中插话纠正方向的协议：收到 <user-interjection> 立即停、复述、重规划、继续。含热键与 CLI 用法。"
@@ -41,12 +41,12 @@ description_en: "Protocol for handling mid-run user interjections delivered as <
 
 路径里的 `~` 指当前用户主目录；数据目录默认 `~/.workbuddy/interrupt`（可用环境变量 `INTERJECT_HOME` 覆盖，本协议出现的所有数据文件都在这个目录下）。
 
-- **热键（仅 Windows）**：按 `Ctrl+Alt+I` 弹出置顶小输入框，输入后按 `Enter` 发送，显示「已插话 ✓」后自动收起；`Esc` 取消。可连续按多次写多条。热键在数据目录的 `config.json` 里 `hotkey` 字段改（如 `ctrl+alt+j`），改完重启小窗。
-- **启动小窗（仅 Windows）**：运行 `~/.workbuddy/interrupt/app/widget/start_widget.vbs`（隐藏窗口启动，无黑框）；开机自启：在仓库的适配器目录运行 `python install.py --autostart`。非 Windows 或没有 tkinter 时没有小窗，直接用 CLI。
-- **CLI（全平台，脚本 / 测试 / 热键被占用时的兜底）**：
+- **热键（仅 Windows，无常驻进程）**：按 `Ctrl+Alt+I` 会启动一次性弹窗（由开始菜单快捷方式 `Interject 插话.lnk` 的快捷键属性触发，Explorer 注册，没有后台进程）。输入后按 `Enter` 即写入收件箱并立刻退出；`Esc` 直接退出不写；再按一次就是新的一次。改热键：编辑数据目录 `config.json` 的 `hotkey` 字段（如 `ctrl+alt+j`）后重跑 `install.py`，或直接 `python install.py --hotkey ctrl+alt+j`。不开机自启，也不在宿主里留下后台任务。
+- **手动打开弹窗 / 关闭**：`interject popup` 起一次弹窗（已开着会提示已打开）；`interject stop` 关掉当前开着的弹窗。
+- **CLI（全平台，脚本 / 测试 / 非 Windows 的兜底）**：
   - Windows：`~/.workbuddy/interrupt/app/bin/interject.cmd add "别动测试文件，只改源码"`
   - macOS / Linux：`~/.workbuddy/interrupt/app/bin/interject add "别动测试文件，只改源码"`（或 `python ~/.workbuddy/interrupt/app/bin/interject.py add "…"`）
-  - `interject list` 看待消费 / 已作废 / 已消费；`interject clear` 清空待消费；`interject status` 看待消费数、热键、小窗进程、`events.log` 尾部。
+  - `interject list` 看待消费 / 已作废 / 已消费；`interject clear` 清空待消费；`interject status` 看待消费数、热键、弹窗状态、`widget.log` 与 `events.log` 尾部。
 - **查看证据**：`~/.workbuddy/interrupt/events.log`，每次触发一行 `hook.fired`，`outcome` 为 `deny` / `inject` / `block` / `void` / `none` / `skip_subagent`。
 - **生效时机（限制）**：插话不会打断正在流式生成的 thinking / 输出；它在下一个边界生效：下一次工具调用前（拦截并注入）、一次工具返回后（附加提示）、或回合结束前（阻止收尾并继续）。整个回合都不调用工具且已经结束时，插话会留到该会话下一次工具调用或结束边界再注入；如果用户在对话框里直接发了新消息，残留插话会被标记作废，不重复注入。
-- **不生效时排查**：看 `events.log` 有没有新的 `hook.fired`；没有就重启宿主再试、重跑 `install.py`，并确认 `~/.workbuddy/settings.json` 里有 `hooks.PreToolUse` 且命令含 `interject_hook.py`；热键冲突看 `widget.log` 里的 `hotkey.register.failed`，此时改用 CLI。
+- **不生效时排查**：看 `events.log` 有没有新的 `hook.fired`；没有就重启宿主再试、重跑 `install.py`，并确认 `~/.workbuddy/settings.json` 里有 `hooks.PreToolUse` 且命令含 `interject_hook.py`；热键没反应就看开始菜单快捷方式 `Interject 插话.lnk` 是否还在、属性里的快捷键是否为 `Ctrl+Alt+I`，或 `widget.log` 最后几行，此时改用 `interject popup` / `interject add "…"`。

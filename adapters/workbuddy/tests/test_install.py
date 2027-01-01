@@ -5,6 +5,7 @@ Run from the repo root:
 """
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -73,6 +74,67 @@ class TestWidgetAvailability(unittest.TestCase):
     def test_no_tk_python(self):
         self.assertFalse(installer.widget_available("win32", None))
         self.assertFalse(installer.widget_available("win32", ""))
+
+
+class TestShortcutHotkey(unittest.TestCase):
+    def test_default_spec_is_normalized(self):
+        self.assertEqual(installer.build_shortcut_hotkey("ctrl+alt+i"), "CTRL+ALT+I")
+        self.assertEqual(installer.build_shortcut_hotkey(" Ctrl + Alt + J "), "CTRL+ALT+J")
+        self.assertEqual(installer.build_shortcut_hotkey("shift+ctrl+f5"), "CTRL+SHIFT+F5")
+
+    def test_needs_ctrl_or_alt(self):
+        with self.assertRaises(ValueError):
+            installer.build_shortcut_hotkey("shift+i")
+
+    def test_rejects_unsupported_parts(self):
+        for bad in ("", "ctrl+alt", "ctrl+alt+space", "ctrl+alt+f13", "win+i"):
+            with self.assertRaises(ValueError, msg=bad):
+                installer.build_shortcut_hotkey(bad)
+
+    def test_shortcut_properties(self):
+        app = Path(r"C:\Users\A B\.workbuddy\interrupt\app")
+        vbs = app / "widget" / "start_widget.vbs"
+        spec = installer.programs_shortcut_spec(installer._system32("wscript.exe"), vbs, app, "CTRL+ALT+I")
+        self.assertTrue(spec["TargetPath"].lower().endswith("wscript.exe"))
+        self.assertEqual(spec["Arguments"], f'"{vbs}"')
+        self.assertEqual(spec["WorkingDirectory"], str(app))
+        self.assertEqual(spec["WindowStyle"], 7)
+        self.assertEqual(spec["Hotkey"], "CTRL+ALT+I")
+        self.assertEqual(installer.shortcut_path().name, "Interject 插话.lnk")
+        self.assertEqual(installer.shortcut_path().parent.name, "Programs")
+
+    def test_vbs_string_escaping(self):
+        self.assertEqual(installer._vbs_str('a"b'), '"a""b"')
+
+
+class TestHotkeyResolution(unittest.TestCase):
+    def setUp(self):
+        self.home = Path(tempfile.mkdtemp(prefix="interject-hotkey-"))
+        self.old = os.environ.get("INTERJECT_HOME")
+        os.environ["INTERJECT_HOME"] = str(self.home)
+
+    def tearDown(self):
+        if self.old is None:
+            os.environ.pop("INTERJECT_HOME", None)
+        else:
+            os.environ["INTERJECT_HOME"] = self.old
+        shutil.rmtree(self.home, ignore_errors=True)
+
+    def test_arg_wins_and_config_is_used_otherwise(self):
+        self.assertEqual(installer.resolve_hotkey("ctrl+alt+j"), "CTRL+ALT+J")
+        (self.home / "config.json").write_text('{"hotkey": "ctrl+shift+k"}', encoding="utf-8")
+        self.assertEqual(installer.resolve_hotkey(None), "CTRL+SHIFT+K")
+
+    def test_unusable_config_falls_back_to_default(self):
+        (self.home / "config.json").write_text('{"hotkey": "shift+k"}', encoding="utf-8")
+        self.assertEqual(installer.resolve_hotkey(None), "CTRL+ALT+I")
+
+    def test_save_hotkey_keeps_other_keys(self):
+        (self.home / "config.json").write_text('{"hotkey": "ctrl+alt+i", "main_agent_types": ["cli"]}', encoding="utf-8")
+        installer.save_hotkey("ctrl+alt+j")
+        cfg = json.loads((self.home / "config.json").read_text(encoding="utf-8"))
+        self.assertEqual(cfg["hotkey"], "ctrl+alt+j")
+        self.assertEqual(cfg["main_agent_types"], ["cli"])
 
 
 class TestPathResolution(unittest.TestCase):
