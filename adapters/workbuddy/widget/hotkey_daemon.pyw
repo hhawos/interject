@@ -170,7 +170,8 @@ def main(platform_name: str | None = None) -> int:
         worker.start()
 
         probe = os.environ.get("INTERJECT_DAEMON_TEST_ENTER")
-        if probe:
+        rec_probe = os.environ.get("INTERJECT_DAEMON_TEST_RECYCLE")
+        if probe or rec_probe:
             def _submit_once(text: str):
                 ui.show("test")
                 ui.entry.delete(0, "end")
@@ -178,10 +179,25 @@ def main(platform_name: str | None = None) -> int:
                 ui.on_return()
                 popup.widget_log({"event": "hotkey.daemon.test.entered", "pid": os.getpid()})
 
+            def _recycle_once(mid: str):
+                ui.show("test")
+                for r in ui.panel.rows:
+                    if r["view"]["id"] == mid:
+                        r["label"].event_generate("<Button-1>", when="now")
+                        popup.widget_log({"event": "hotkey.daemon.test.recycled", "pid": os.getpid(),
+                                          "id": mid, "chars": len(ui.entry.get()),
+                                          "entry": ui.entry.get(), "rows": len(ui.panel.rows)})
+                        if os.environ.get("INTERJECT_DAEMON_TEST_ENTER_RECYCLED"):
+                            ui.on_return()
+                        break
+
             def _probe():
-                _submit_once(probe)
-                if os.environ.get("INTERJECT_DAEMON_TEST_TWICE"):
-                    ui.root.after(150, lambda: _submit_once(probe + " 第二条"))
+                if probe:
+                    _submit_once(probe)
+                    if os.environ.get("INTERJECT_DAEMON_TEST_TWICE"):
+                        ui.root.after(150, lambda: _submit_once(probe + " 第二条"))
+                if rec_probe:
+                    ui.root.after(150, lambda: _recycle_once(rec_probe))
             ui.root.after(250, _probe)
         return ui.run()
     finally:

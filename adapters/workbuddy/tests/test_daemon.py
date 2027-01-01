@@ -216,6 +216,45 @@ class TestDaemonProcess(TempHome):
                 p.kill()
             p.wait(timeout=10)
 
+    def test_prewarmed_popup_recycles_and_submits_new_id(self):
+        long_text = "请只改 " + "核心模块 " * 20 + "，不要动测试文件"
+        entry = {"id": "old1", "ts": 1700000000.0, "text": long_text,
+                 "source": "hotkey", "sid": "sid-a"}
+        (self.home / core.INBOX).write_text(json.dumps(entry, ensure_ascii=False) + "\n", encoding="utf-8")
+        st = core.default_state()
+        st["sessions"] = {"sid-a": {"consumed": ["old1"], "updated": 1700000010.0}}
+        core.save_state(st)
+        ev = {"ts": core.now_iso(), "ts_epoch": time.time(),
+              "event": "hook.fired", "session_id": "sid-a"}
+        (self.home / core.EVENTS).write_text(json.dumps(ev, ensure_ascii=False) + "\n", encoding="utf-8")
+
+        p = self.start_daemon({"INTERJECT_DAEMON_TEST_RECYCLE": "old1",
+                               "INTERJECT_DAEMON_TEST_ENTER_RECYCLED": "1"})
+        try:
+            self.wait_event("hotkey.daemon.ready")
+            recycled = self.wait_event("hotkey.daemon.test.recycled")[0]
+            self.assertEqual(recycled["entry"], long_text)
+            self.assertEqual(recycled["chars"], len(long_text))
+            self.assertEqual(recycled["rows"], 0)
+            self.assertIsNone(p.poll(), "回填回车后守护必须继续待命")
+            self.assertEqual(core.load_state()["deleted"], ["old1"])
+            self.assertEqual(core.load_state()["voided"], ["old1"])
+            rows = self.inbox()
+            self.assertEqual(len(rows), 2)
+            self.assertEqual(rows[-1]["text"], long_text)
+            self.assertEqual(rows[-1]["source"], "hotkey")
+            self.assertNotEqual(rows[-1]["id"], "old1")
+            events = [e["event"] for e in self.widget_log()]
+            self.assertEqual(events.count("popup.ui.init"), 1)
+            self.assertEqual(events.count("popup.recycle"), 1)
+            self.assertEqual(events.count("popup.submit"), 1)
+            self.assertNotIn("popup.exit", events)
+        finally:
+            core.stop_daemon()
+            if p.poll() is None:
+                p.kill()
+            p.wait(timeout=10)
+
     def test_launcher_is_idempotent_and_fast_when_ready(self):
         r1 = subprocess.run([PY, str(LAUNCHER)], env=self.env, capture_output=True, timeout=15)
         self.assertEqual(r1.returncode, 0, r1.stderr)

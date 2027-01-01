@@ -9,9 +9,11 @@ Panel behavior:
   1. small always-on-top panel: scrollable list of recent interjections on top,
      input box below,
   2. each row shows `[source|status] time summary` for the current session;
-     consumed and voided rows are struck through and greyed out; `×` removes
-     one row from the list and globally voids it (cursor.json only, inbox.jsonl
-     history is kept) and refreshes the list without closing,
+     consumed and voided rows are struck through and greyed out; clicking the
+     row text puts that entry's full original text into the input box and
+     removes the entry (cursor.deleted + voided), while `×` removes the entry
+     without touching the input box; both work on every status and refresh the
+     list without closing,
   3. Enter -> append text to inbox.jsonl (source="hotkey"), Esc -> cancel.
 
 No third-party dependencies (tkinter + ctypes only). Needs Windows and a Python
@@ -52,7 +54,8 @@ else:  # keep the module importable for tests on other platforms
     kernel32 = None
 
 # window theme
-BG, FG, MUTED, OK, BAD, ACCENT = "#111827", "#f9fafb", "#9ca3af", "#34d399", "#f87171", "#fbbf24"
+BG, FG, MUTED, OK, BAD, ACCENT, HOVER_BG = (
+    "#111827", "#f9fafb", "#9ca3af", "#34d399", "#f87171", "#fbbf24", "#1f2937")
 FONT = "Microsoft YaHei UI"
 WINDOW_W, WINDOW_H = 660, 272
 INPUT_H = 72
@@ -60,6 +63,7 @@ LIST_H = WINDOW_H - INPUT_H
 LIST_LIMIT = 7
 SUMMARY_CHARS = 30
 STATUS_LABEL = {"pending": "待消费", "consumed": "已消费", "voided": "已作废"}
+RECYCLE_TIP = "点击回填到输入框 · × 删除"
 
 
 def widget_log(rec: dict) -> None:
@@ -120,8 +124,9 @@ def build_views(inbox: list[dict], st: dict, sid: str) -> list[dict]:
     """Classify entries owned by `sid` or unassigned into EntryView rows.
 
     Deleted entries and entries owned by another session are excluded.
-    EntryView = {"id","ts","source","status","struck","label","summary","time","display"}.
+    EntryView = {"id","ts","source","status","struck","label","summary","time","display","text"}.
     status is "voided" > "consumed" > "pending"; struck is True unless pending.
+    `text` is the full original inbox text, kept separate from the truncated `summary`.
     """
     voided = core.voided_set(st)
     deleted = set(st.get("deleted", []))
@@ -150,6 +155,7 @@ def build_views(inbox: list[dict], st: dict, sid: str) -> list[dict]:
             "summary": summary,
             "time": when,
             "display": f"[{m['source']}|{label}] {when} {summary}",
+            "text": m["text"],
         })
     return views
 
@@ -240,10 +246,12 @@ def focus_pid(pid: int) -> bool:
 class ListPanel:
     """Scrollable top area of the popup: one row per recent interjection plus `×`."""
 
-    def __init__(self, tk, parent, on_delete):
+    def __init__(self, tk, parent, on_delete, on_recycle=None):
         self.tk = tk
         self.on_delete = on_delete
+        self.on_recycle = on_recycle
         self.rows: list[dict] = []
+        self._tip = None
         self.container = tk.Frame(parent, bg=BG, height=LIST_H)
         self.container.pack(fill="x", pady=(6, 2))
         self.container.pack_propagate(False)
@@ -261,7 +269,38 @@ class ListPanel:
     def _wheel(self, event):
         self.canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
 
+    def _tip_hide(self):
+        if self._tip is not None:
+            try:
+                self._tip.destroy()
+            except Exception:
+                pass
+            self._tip = None
+
+    def _tip_show(self, event):
+        if self.on_recycle is None or self._tip is not None:
+            return
+        try:
+            tip = self.tk.Toplevel(self.container)
+            tip.overrideredirect(True)
+            tip.configure(bg=ACCENT)
+            self.tk.Label(tip, text=RECYCLE_TIP, bg=ACCENT,
+                          fg="#111827", font=(FONT, 9)).pack(padx=6, pady=2)
+            tip.wm_geometry(f"+{event.x_root + 12}+{event.y_root + 18}")
+            self._tip = tip
+        except Exception:
+            pass
+
+    def _hover_in(self, widget, event):
+        widget.configure(bg=HOVER_BG)
+        self._tip_show(event)
+
+    def _hover_out(self, widget):
+        widget.configure(bg=BG)
+        self._tip_hide()
+
     def refresh(self) -> list[dict]:
+        self._tip_hide()
         for w in self.inner.winfo_children():
             w.destroy()
         self.rows = []
@@ -272,8 +311,14 @@ class ListPanel:
             row.pack_propagate(False)
             label = self.tk.Label(row, text=view["display"], bg=BG,
                                   fg=MUTED if view["struck"] else FG,
-                                  font=row_font(view["struck"]), anchor="w")
+                                  font=row_font(view["struck"]), anchor="w",
+                                  cursor="hand2" if self.on_recycle else "")
             label.pack(side="left", fill="both", expand=True)
+            if self.on_recycle is not None:
+                mid, text = view["id"], view["text"]
+                label.bind("<Button-1>", lambda _e, m=mid, t=text: self.on_recycle(m, t))
+                label.bind("<Enter>", lambda e, w=label: self._hover_in(w, e))
+                label.bind("<Leave>", lambda _e, w=label: self._hover_out(w))
             btn = self.tk.Button(row, text="×", width=2, bg=BG,
                                  fg=MUTED if view["struck"] else ACCENT,
                                  relief="flat", bd=0, font=(FONT, 11),
@@ -332,8 +377,25 @@ class PopupUI:
                 widget_log({"event": "popup.delete.failed", "id": mid, "error": repr(e)})
             self.refresh_list()
 
+        def on_recycle(mid: str, text: str):
+            """Move the full original text into the input box and remove the source entry."""
+            try:
+                deleted = delete_entry(mid)
+                widget_log({"event": "popup.recycle", "id": mid,
+                            "chars": len(text), "added": deleted})
+            except Exception as e:  # noqa: BLE001
+                widget_log({"event": "popup.recycle.failed", "id": mid, "error": repr(e)})
+            try:
+                self.entry.delete(0, "end")
+                self.entry.insert(0, text)
+                self.entry.focus_set()
+                self.entry.selection_range(0, "end")
+            except Exception as e:  # noqa: BLE001
+                widget_log({"event": "popup.recycle.fill_failed", "id": mid, "error": repr(e)})
+            self.refresh_list()
+
         try:
-            self.panel = ListPanel(tk, self.frame, on_delete)
+            self.panel = ListPanel(tk, self.frame, on_delete, on_recycle)
             widget_log({"event": "popup.list.init", "limit": LIST_LIMIT})
         except Exception as e:  # noqa: BLE001
             self.panel = None
@@ -501,7 +563,8 @@ def main(platform_name: str | None = None) -> int:
 
         probe = os.environ.get("INTERJECT_POPUP_TEST_ENTER")  # test seam: simulate typing + Enter
         del_probe = os.environ.get("INTERJECT_POPUP_TEST_DELETE")  # test seam: click `×` on one id
-        if probe or del_probe:
+        rec_probe = os.environ.get("INTERJECT_POPUP_TEST_RECYCLE")  # test seam: click row text on one id
+        if probe or del_probe or rec_probe:
             def _render_rows():
                 rows = [
                     {"id": r["view"]["id"], "display": r["label"].cget("text"),
@@ -514,13 +577,24 @@ def main(platform_name: str | None = None) -> int:
             def _probe():
                 if ui.panel is not None:
                     _render_rows()
+                if rec_probe and ui.panel is not None:
+                    for r in ui.panel.rows:
+                        if r["view"]["id"] == rec_probe:
+                            r["label"].event_generate("<Button-1>", when="now")
+                            _render_rows()
+                            widget_log({"event": "popup.recycle.probe", "id": rec_probe,
+                                        "chars": len(ui.entry.get()), "entry": ui.entry.get(),
+                                        "rows": len(ui.panel.rows)})
+                            break
                 if del_probe and ui.panel is not None:
                     for r in ui.panel.rows:
                         if r["view"]["id"] == del_probe:
                             r["delete"].invoke()
                             _render_rows()
                             break
-                if probe:
+                if probe == "__recycled__":  # submit the recycled text without replacing it
+                    ui.entry.event_generate("<Return>")
+                elif probe:
                     ui.entry.insert(0, probe)
                     ui.entry.event_generate("<Return>")
                 else:

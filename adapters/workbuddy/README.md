@@ -106,7 +106,10 @@ WorkBuddy SessionStart
               非 WorkBuddy → 记 hotkey.ignored，忽略（不弹、不抢别的软件）
               WorkBuddy   → 记 hotkey.pressed → root.after(0, ui.show) → 记 popup.shown
         上方：当前会话最近 7 条插话列表 [来源|状态] 时间 摘要（已消费 / 历史已作废加删除线并灰显）
-        右侧 ×：从列表移除该条，并把 id 写进 cursor.json 的 deleted 与 voided，记 popup.delete，弹窗保持打开
+        点正文（待消费 / 已消费 / 已作废均支持）：从 inbox 原始条目取完整原文回填下方输入框
+                → 聚焦并全选 → 原 id 写进 cursor.json 的 deleted 与 voided，记 popup.recycle 与 popup.delete
+                → 行立即消失，弹窗保持打开；回填后回车是带新 id 的新插话
+        右侧 ×：只把 id 写进 deleted 与 voided 并从列表移除该条，不动输入框，记 popup.delete 与 popup.delete.click
         下方：原输入框（显示当前会话「待消费 N 条」）
         Enter → core.add_interjection(text, source="hotkey", sid=当前会话) 写入 inbox.jsonl
                 → ui.hide() 隐藏弹窗、刷新列表、守护继续待命
@@ -115,7 +118,7 @@ WorkBuddy SessionStart
 
 - 前台判定见 `hotkey_daemon.is_workbuddy_foreground()`：由 `GetForegroundWindow` → `GetWindowThreadProcessId` → `core.process_image()` 取进程名，等于 `WorkBuddy-app`（大小写不敏感）或窗口标题含 `WorkBuddy` 才放行。这样热键只在 WorkBuddy 内使用，其它软件前台时完全忽略。
 - 预热：`PopupUI` 在 `hotkey_popup.pyw` 里定义，守护与一次性弹窗共用同一实现（无重复 UI 代码）。`widget.log` 的 `hotkey.pressed` 与 `popup.shown` 都带 `ts_epoch`，可直接算热键延迟。
-- 列表数据来源：`inbox.jsonl` + `cursor.json`，按会话隔离，新对话不显示旧对话历史。当前会话只认 `events.log` 最近一条带 `session_id` 且距今不超过 120 秒的事件，否则留空未归属，由下一次 hook 首次看到时认领。列表只显示归属当前会话或未归属的条目，排除 `deleted`；状态分类 `voided > consumed > pending`，已消费与历史已作废条目加删除线并灰显。点 `×` 调用 `delete_entry`，同时写 `deleted` 和 `voided`（`core.FileLock` + `core.save_state` 原子写），刷新列表后该行立即消失；`inbox.jsonl` 历史保留，重复点幂等，hook 不再注入它。缺 tkinter 或列表 UI 创建失败时降级为只有输入框，不卡死。
+- 列表数据来源：`inbox.jsonl` + `cursor.json`，按会话隔离，新对话不显示旧对话历史。当前会话只认 `events.log` 最近一条带 `session_id` 且距今不超过 120 秒的事件，否则留空未归属，由下一次 hook 首次看到时认领。列表只显示归属当前会话或未归属的条目，排除 `deleted`；状态分类 `voided > consumed > pending`，已消费与历史已作废条目加删除线并灰显。三种状态的正文 Label 都可点击（hand2 光标、悬停高亮与提示「点击回填到输入框 · × 删除」），点击后取 `inbox.jsonl` 对应 id 的完整原文（不是截断摘要）填入输入框、聚焦并全选，再调用 `delete_entry` 写 `deleted` 和 `voided`（`core.FileLock` + `core.save_state` 原子写）并刷新列表；点 `×` 只调用 `delete_entry`，不碰输入框。两种操作都让该行立即消失，`inbox.jsonl` 历史保留，重复点幂等，hook 不再注入原 id；回填后按 `Enter` 写入一条带新 id 的新插话，原 id 不会复活。缺 tkinter 或列表 UI 创建失败时降级为只有输入框，不卡死。
 - 单实例：`Local\interject_daemon_<数据目录哈希>` 与 `Local\interject_popup_<数据目录哈希>` 两个命名互斥量。第二个守护写 `hotkey.daemon.already_running` 后退出 0；一次性弹窗撞上守护时写 `popup.already_running` 并尝试置前，不会双开。退出时清理 `daemon.pid` / `widget.pid`；stale pid 不阻塞下次启动。
 - `interject popup`：脱离当前 shell 起一次弹窗（仅 Windows；daemon 待命时提示「弹窗已预热」并返回 0，不重复弹窗）。
 - `interject stop`：只结束一次性弹窗，不动守护；`interject daemon stop` 停守护；`interject daemon status` 看守护 pid 与热键。
@@ -193,7 +196,7 @@ rem Windows
 ## 数据文件
 
 - `events.log` 里每次 hook 调用一行 `hook.fired`：`hook_event`、`session_id`、`tool`、`outcome`（`deny` / `inject` / `block` / `kept` / `none` / `skip_subagent` / `slash_add` / `slash_status` / `slash_list` / `slash_clear`）、`count`、`ids`（`/interrupt` 写插话时 `form` 为 `raw` 或 `skill`）。>512 KB 轮转为 `events.log.1`。
-- `widget.log`：守护事件 `hotkey.daemon.start`、`hotkey.daemon.ready`、`hotkey.daemon.already_running`、`hotkey.daemon.register_failed`、`hotkey.daemon.launcher.*`、`hotkey.pressed`、`hotkey.ignored`、`popup.shown`、`popup.hide`、`hotkey.daemon.exit`；弹窗事件 `popup.start`、`popup.ui.init`、`popup.list.init`、`popup.list.render`、`popup.delete`（含 `added`）、`popup.delete.click`（含 `added`）、`popup.submit`、`popup.cancel`、`popup.exit`（含 `reason`）、`popup.already_running`、`popup.tk.missing`。守护/弹窗存活期间存在 `daemon.pid` 与 `widget.pid`。
+- `widget.log`：守护事件 `hotkey.daemon.start`、`hotkey.daemon.ready`、`hotkey.daemon.already_running`、`hotkey.daemon.register_failed`、`hotkey.daemon.launcher.*`、`hotkey.pressed`、`hotkey.ignored`、`popup.shown`、`popup.hide`、`hotkey.daemon.exit`；弹窗事件 `popup.start`、`popup.ui.init`、`popup.list.init`、`popup.list.render`、`popup.delete`（含 `added`）、`popup.delete.click`（含 `added`）、`popup.recycle`（含 `id`、`chars`、`added`）、`popup.submit`、`popup.cancel`、`popup.exit`（含 `reason`）、`popup.already_running`、`popup.tk.missing`。守护/弹窗存活期间存在 `daemon.pid` 与 `widget.pid`。
 - `install.log`：每次安装 / 卸载结果。
 
 ## 自己验证
@@ -211,7 +214,8 @@ rem Windows
 - 如果 agent 整个回合不调用任何工具并且已经结束，插话留在收件箱，等该会话下一次工具调用或结束边界才注入；在对话框里发普通消息**不会**清掉它（`UserPromptSubmit` 记 `outcome=kept`）。
 - `/interrupt` 与热键、CLI 走同一条收件箱与边界：它拦下的是「提交后」的 prompt，不能打断正在流式生成 thinking / 文本；空闲时写入的插话没有回合可注入，会留在收件箱等下一个边界。桌面端运行中能否在输入框发送 `/interrupt` 没有自动化端到端验证（见上一节「已知限制」）。
 - `Stop` hook 只在正常完成（`stopReason=completed`）时能把回合拉回来继续；用户手动点停止（interrupted / cancelled）时引擎会丢弃 `Stop` block，这时插话留在队列里，下次该会话工具调用时注入。
-- 只有弹窗点 `×` 与显式 `clear`（`/interrupt clear` / `interject clear`）会清除待消费插话；弹窗点 `×` 的手动删除是全局的（从列表移除并写 `deleted` 与 `voided`），历史 `voided` 条目仍以删除线灰显，可点 `×` 移除。
+- 弹窗点正文回填、点 `×` 与显式 `clear`（`/interrupt clear` / `interject clear`）会清除待消费插话；弹窗两种点击的手动删除都是全局的（从列表移除并写 `deleted` 与 `voided`），三种状态都适用，历史 `voided` 条目仍以删除线灰显，可点正文回填或点 `×` 移除。回填后回车写入的是新 id 的新插话，原条目不会复活。
+- 回填和删除只改本地 `inbox.jsonl` / `cursor.json`，已经注入模型的历史无法撤回；想纠正已经发给模型的插话，只能回填改写后再发一条新插话。
 - 子代理不消费也不接收插话（见上）。
 - hook 每次调用是一个新 python 进程：经 Git Bash 实测 8 次为 209–253 ms（中位 217 ms），空闲后第一次最高约 0.5 s，这笔开销加到每个工具调用上；不需要插话时可在 `settings.json` 里临时删掉 `hooks.PostToolUse` 降噪，或卸载。
 - Windows 上依赖 Git Bash（WorkBuddy 在该平台本来就要求它）。python 解释器路径写在 hook 命令里，升级 / 卸载 python 后要重跑 `install.py`。
