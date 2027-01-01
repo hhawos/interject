@@ -93,7 +93,7 @@ python adapters/workbuddy/install.py --hotkey ctrl+alt+j   # 可选：换热键�
 **热键弹窗（仅 Windows，需要带 tkinter 的 Python）**
 
 - **无常驻进程。** 全局热键由开始菜单快捷方式 `Interject 插话.lnk` 的「快捷键」属性提供，Explorer 自己注册，不需要任何守护进程。
-- 按 `Ctrl+Alt+I`：启动一次 `hotkey_popup.pyw`，屏幕中下方弹出置顶输入框，标题旁显示「待消费 N 条」。`Enter` 把文本写进 `inbox.jsonl`（`source="hotkey"`）后**进程立即退出**；`Esc` 直接退出不写；空白回车不写、窗口留着。
+- 按 `Ctrl+Alt+I`：启动一次 `hotkey_popup.pyw`，屏幕中下方弹出置顶面板，上方是最近 7 条插话列表（`[来源|待消费/已消费/已作废] 时间 摘要`），已消费与已作废条目加删除线并灰显，每条右侧 `×` 点一下就把该 id 写进 `cursor.json` 的 `voided`（保留 `inbox.jsonl` 历史，弹窗保持打开方便连删）；下方是原来的输入框，显示「待消费 N 条」。`Enter` 把文本写进 `inbox.jsonl`（`source="hotkey"`）后**进程立即退出**；`Esc` 直接退出不写；空白回车不写、窗口留着。
 - 也可以不等热键：`interject popup` 立刻脱离当前 shell 起一次弹窗并返回；`interject stop` 关掉当前开着的弹窗（幂等）。
 - 单实例：弹窗启动时抢一个命名互斥量，已有弹窗开着就记日志、尝试把它置前，然后自己直接退出，不会双开。进程退出时删掉自己的 `widget.pid`；残留的 stale pid 文件不阻塞下次启动。
 - 改热键：`python install.py --hotkey ctrl+alt+j`（会同时写回 `config.json`），或直接编辑 `~/.workbuddy/interrupt/config.json` 的 `"hotkey"` 后重跑 `install.py`。支持 `CTRL` / `ALT` / `SHIFT` + 字母 / 数字 / F1–F12，至少要有一个 CTRL 或 ALT（Windows 快捷方式热键的限制）。

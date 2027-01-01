@@ -61,7 +61,7 @@
 | --- | --- |
 | `config.json` | `{"hotkey": "ctrl+alt+i"}`；可加 `"main_agent_types": [...]` 覆盖主会话 agent 名单 |
 | `events.log` | hook / CLI 审计日志，每行一个 JSON；超过 512 KB 轮转为 `events.log.1` |
-| `widget.log` | 弹窗日志（仅 Windows）：`popup.start` / `popup.submit` / `popup.cancel` / `popup.exit` / `popup.already_running` |
+| `widget.log` | 弹窗日志（仅 Windows）：`popup.start` / `popup.list.init` / `popup.delete` / `popup.submit` / `popup.cancel` / `popup.exit` / `popup.already_running` |
 | `install.log` | 安装 / 卸载结果 |
 | `state.lock` | 跨进程互斥用的锁文件（见 §6） |
 | `widget.pid` | 弹窗进程号，只在该弹窗开着时存在；退出时由它自己删除 |
@@ -71,8 +71,8 @@
 热键入口是开始菜单快捷方式 `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Interject 插话.lnk` 的「快捷键」属性（默认 `CTRL+ALT+I`）。Explorer 负责注册这个热键，**不需要任何守护进程**：按下才启动一次 `wscript.exe start_widget.vbs` → `pythonw.exe hotkey_popup.pyw`。弹窗是纯一次性进程：
 
 1. 抢命名互斥量 `Local\interject_popup_<数据目录 sha1 前 12 位>`，拿不到说明已有弹窗开着 → 记 `popup.already_running`、尝试把已有窗口置前、退出码 0；
-2. 写 `widget.pid`（自己的 pid），显示置顶输入框（居中偏下、自动聚焦、显示待消费条数）；
-3. `Enter` → `add_interjection(text, source="hotkey")` 写 `inbox.jsonl` → 销毁窗口 → 退出；`Esc` → 不写，退出；空白回车不写、窗口留着；
+2. 写 `widget.pid`（自己的 pid），显示置顶面板：上方是最近 7 条插话的可滚动列表（`[来源|状态] 时间 摘要`），下方是原输入框（居中偏下、自动聚焦、显示待消费条数）；
+3. 列表只读 `inbox.jsonl` + `cursor.json`，当前会话从 `events.log` / `cursor.json` 最近活动的 `session_id` 推断；`id ∈ voided` 标「已作废」、`id ∈ sessions[sid].consumed` 标「已消费」，两者用 Tk `overstrike=True` 加删除线并灰显，其余标「待消费」正常高亮。每条右侧 `×` 把该 id 追加到 `cursor.json` 的 `voided`（`state.lock` + 临时文件 + `os.replace`，重复点幂等）、记 `popup.delete` 并刷新列表，弹窗不关；`Enter` → `add_interjection(text, source="hotkey")` 写 `inbox.jsonl` → 销毁窗口 → 退出；`Esc` → 不写，退出；空白回车不写、窗口留着；列表 UI 初始化失败时降级为只有输入框；
 4. `finally`：删自己的 `widget.pid`、关互斥量、记 `popup.exit`。进程结束即全部释放，崩溃也不会留下锁或 pid 残骸。
 
 因此系统里没有常驻进程、没有开机自启项、没有计划任务。CLI 侧对应 `interject popup`（脱离 shell 起一次，立刻返回；已开着则提示并返回 0）与 `interject stop`（按 `widget.pid` 加命令行匹配结束弹窗，幂等）。stale pid（文件里的进程已死）不阻塞启动：单实例判定只看互斥量，`stop` 也只在那个 pid 仍是存活的 python 进程时才动手。
@@ -155,8 +155,12 @@
         │       └─ add_interjection(内容, source="slash")  → 整条 prompt block
         │                                                  status = pending（下一步边界照常投递）
         │
-        └── 用户跑 `interject clear`（void_pending）
-                └─ 同上
+        ├── 用户跑 `interject clear`（void_pending）
+        │       └─ 同上
+        │
+        └── 用户在弹窗点某条的 `×`（popup.delete_entry）
+                └─ 只把该 id 追加进 voided，inbox.jsonl 历史不动
+                                                  status = voided（所有会话，重复点幂等）
 ```
 
 关键语义：

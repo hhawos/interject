@@ -18,6 +18,7 @@ adapters/workbuddy/
   tests/test_hook.py         hook、CLI、settings 合并的单元测试
   tests/test_install.py      可移植层单测：hook 命令构造、路径解析、平台降级、快捷方式热键
   tests/test_popup.py        弹窗单测：inbox 写入、空输入、pid 文件、单实例互斥、平台分支、真实进程
+  tests/test_popup_list.py   弹窗列表单测：状态分类 / 删除线、最近 N 条、幂等删除、Tk 渲染与按钮回调
 ```
 
 安装后的布局（`~/.workbuddy/interrupt/`，可用 `INTERJECT_HOME` 覆盖）：
@@ -90,11 +91,15 @@ hook 引擎在 Windows 上用 Git Bash 执行命令（`bash.exe -c "<command>"`�
 快捷键按下
   → wscript.exe "<app>\widget\start_widget.vbs"   （窗口样式 7，无黑框）
   → start_widget.vbs: WshShell.Run pythonw.exe "<app>\widget\hotkey_popup.pyw", 0, False，随即结束
-  → hotkey_popup.pyw: 抢单实例互斥量 → 显示置顶输入框（居中偏下，自动聚焦，显示「待消费 N 条」）
+  → hotkey_popup.pyw: 抢单实例互斥量 → 显示置顶面板（居中偏下，自动聚焦）
+        上方：最近 7 条插话列表 [来源|状态] 时间 摘要（已消费 / 已作废加删除线并灰显）
+        右侧 ×：把该 id 写进 cursor.json 的 voided，记 popup.delete，刷新列表，弹窗保持打开
+        下方：原输入框（显示「待消费 N 条」）
         Enter → core.add_interjection(text, source="hotkey") 写入 inbox.jsonl → 进程立即退出
         Esc   → 不写，直接退出
 ```
 
+- 列表数据来源：`inbox.jsonl` + `cursor.json`，当前会话从 `events.log` / `cursor.json` 的最近活动 `session_id` 推断；只读分类，改动现有消费语义。手动删除只往 `voided` 追加 id（复用 `core.FileLock` + `core.save_state` 原子写），不抹掉 `inbox.jsonl` 的历史行，重复点同一个 `×` 幂等；删除后 hook 不再注入它。缺 tkinter 或列表 UI 创建失败时降级为只有输入框，不卡死。
 - 单实例：`Local\interject_popup_<数据目录哈希>` 命名互斥量。已有弹窗开着时，新进程写一条 `popup.already_running` 到 `widget.log`、尝试把已有窗口置前，然后自己退出（退出码 0）；不会双开。
 - 退出时删掉自己的 `widget.pid`；stale pid 文件（进程已死）不阻塞下次启动，`stop` 只按仍存活的 python 进程处理它。
 - `interject popup`：脱离当前 shell 起一次弹窗（`DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW`，stdio 全接 NUL），命令立即返回；已有弹窗则提示「插话窗口已经打开」并返回 0。
@@ -168,7 +173,7 @@ rem Windows
 ## 数据文件
 
 - `events.log` 里每次 hook 调用一行 `hook.fired`：`hook_event`、`session_id`、`tool`、`outcome`（`deny` / `inject` / `block` / `void` / `none` / `skip_subagent` / `slash_add` / `slash_status` / `slash_list` / `slash_clear`）、`count`、`ids`（`/interrupt` 写插话时 `form` 为 `raw` 或 `skill`）。>512 KB 轮转为 `events.log.1`。
-- `widget.log`：弹窗事件 `popup.start`、`popup.submit`、`popup.cancel`、`popup.exit`（含 `reason`）、`popup.already_running`、`popup.tk.missing`。弹窗开着时才存在 `widget.pid`。
+- `widget.log`：弹窗事件 `popup.start`、`popup.list.init`、`popup.delete`、`popup.submit`、`popup.cancel`、`popup.exit`（含 `reason`）、`popup.already_running`、`popup.tk.missing`。弹窗开着时才存在 `widget.pid`。
 - `install.log`：每次安装 / 卸载结果。
 
 ## 自己验证

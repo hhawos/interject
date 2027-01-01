@@ -43,7 +43,7 @@ description_en: "Protocol for handling mid-run user interjections delivered as <
 
 路径里的 `~` 指当前用户主目录；数据目录默认 `~/.workbuddy/interrupt`（可用环境变量 `INTERJECT_HOME` 覆盖，本协议出现的所有数据文件都在这个目录下）。
 
-- **热键（仅 Windows，无常驻进程）**：按 `Ctrl+Alt+I` 会启动一次性弹窗（由开始菜单快捷方式 `Interject 插话.lnk` 的快捷键属性触发，Explorer 注册，没有后台进程）。输入后按 `Enter` 即写入收件箱并立刻退出；`Esc` 直接退出不写；再按一次就是新的一次。改热键：编辑数据目录 `config.json` 的 `hotkey` 字段（如 `ctrl+alt+j`）后重跑 `install.py`，或直接 `python install.py --hotkey ctrl+alt+j`。不开机自启，也不在宿主里留下后台任务。
+- **热键（仅 Windows，无常驻进程）**：按 `Ctrl+Alt+I` 会启动一次性弹窗（由开始菜单快捷方式 `Interject 插话.lnk` 的快捷键属性触发，Explorer 注册，没有后台进程）。面板上方显示最近 7 条插话及状态，已消费 / 已作废加删除线，点右侧 `×` 可手动删除（只写游标 `voided`，历史保留，弹窗保持打开）；下方输入框按 `Enter` 即写入收件箱并立刻退出；`Esc` 直接退出不写；再按一次就是新的一次。改热键：编辑数据目录 `config.json` 的 `hotkey` 字段（如 `ctrl+alt+j`）后重跑 `install.py`，或直接 `python install.py --hotkey ctrl+alt+j`。不开机自启，也不在宿主里留下后台任务。
 - **对话框命令 `/interrupt`（WorkBuddy，免切窗口）**：在对话输入框直接发送 `/interrupt 别用方案B，改走A`。这行字不会变成新一轮对话：`UserPromptSubmit` hook 把它拦下，内容写进收件箱（`source="slash"`），正在跑（或下一个到达边界）的回合照常收到 `<user-interjection>`。`/interrupt` 不带内容只返回待消费条数与用法；`/interrupt list` 看待消费；`/interrupt clear` 清空待消费；内容两端成对的引号会被去掉。同名的 `interrupt` 技能也在斜杠补全里，发送后被 hook 拦下，不会执行技能正文。
 - **手动打开弹窗 / 关闭**：`interject popup` 起一次弹窗（已开着会提示已打开）；`interject stop` 关掉当前开着的弹窗。
 - **CLI（全平台，脚本 / 测试 / 非 Windows 的兜底）**：
