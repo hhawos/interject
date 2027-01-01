@@ -20,12 +20,12 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 WB = HERE.parent
-sys.path.insert(0, str(WB))
+REPO = HERE.parents[2]  # repo root
 
-import core  # noqa: E402
-import install as installer  # noqa: E402
+from adapters.workbuddy import core  # noqa: E402
+from adapters.workbuddy import install as installer  # noqa: E402
 
-POPUP = WB / "widget" / "hotkey_popup.pyw"
+POPUP = REPO / "widget" / "hotkey_popup.pyw"
 IS_WIN = sys.platform.startswith("win")
 
 

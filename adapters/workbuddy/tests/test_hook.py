@@ -19,12 +19,12 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 WB = HERE.parent  # adapters/workbuddy/
-sys.path.insert(0, str(WB))
+REPO = HERE.parents[2]  # repo root
 
-import install as installer  # noqa: E402
+from adapters.workbuddy import install as installer  # noqa: E402
 
 HOOK = WB / "hooks" / "interject_hook.py"
-CLI = WB / "bin" / "interject.py"
+CLI = REPO / "bin" / "interject.py"
 PY = sys.executable
 
 

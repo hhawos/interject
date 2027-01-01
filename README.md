@@ -10,7 +10,7 @@
 >
 > - 光装一份 `SKILL.md` **做不到**运行中插话。本工具靠宿主提供的 hooks 在回合边界把插话注入模型上下文；`skills/breakin/SKILL.md` 只定义模型收到之后怎么做。
 > - **不能打断正在流式生成的 thinking / 文本。** 插话在边界生效：下一次工具调用之前（拦下该调用并说明原因）、一次工具返回之后（附加提示）、或模型准备结束回合时（阻止收尾并继续）。
-> - 目前只适配了 WorkBuddy 桌面版（在 5.13.2 / Windows 上实测）。适配层是独立的，见 [Roadmap](#roadmap)。
+> - 目前已适配两个宿主：WorkBuddy 桌面版（5.13.2 / Windows 实测）与 Trae IDE / CLI（hook 管道与配置合并经单测与沙箱实测，**Trae 真实宿主待用户验证**，见 [`adapters/trae/README.md`](adapters/trae/README.md)）。适配层是独立的，见 [Roadmap](#roadmap)。
 
 ## 目录
 
@@ -19,17 +19,18 @@ README.md
 LICENSE                                  MIT
 docs/DESIGN.md                           协议与生命周期：消息格式、游标、边界、为何不能打断流式 thinking
 skills/breakin/SKILL.md                模型侧「插话协议」：识别 <user-interjection>，立刻停、复述、重规划、继续
-adapters/workbuddy/                      WorkBuddy 适配器（Windows / macOS / Linux）
-  install.py  uninstall.py  core.py
-  hooks/interject_hook.py                hook 进程：按事件名分发 deny / additionalContext / block / keep
-  bin/interject.py                       CLI：add / popup / stop / daemon / list / clear / status
-  bin/start_hotkey_daemon.py             SessionStart 极简启动器（幂等，已在跑时 <0.2s 返回）
-  widget/hotkey_popup.pyw                可复用弹窗 UI（PopupUI）与一次性弹窗入口
-  widget/hotkey_daemon.pyw               驻留热键守护（Windows，仅 WorkBuddy 前台生效）
-  templates/                             interject.cmd / start_widget.vbs 模板
-  tests/test_hook.py  tests/test_install.py  tests/test_popup.py  tests/test_popup_list.py  tests/test_daemon.py
-  README.md                              适配器细节、验证步骤、故障排查
+interject_core/                          宿主无关核心包（纯标准库）：core.py 收件箱/游标/事件、hooklib.py 事件分发、hookconfig.py hooks 合并、runtime.py 安装助手
+bin/interject.py                         共享 CLI 入口（宿主决定默认数据目录）
+bin/start_hotkey_daemon.py               SessionStart 极简启动器（幂等，已在跑时 <0.2s 返回）
+widget/hotkey_popup.pyw                  可复用弹窗 UI（PopupUI）与一次性弹窗入口
+widget/hotkey_daemon.pyw                 驻留热键守护（Windows；前台判定按宿主 config.json 参数化）
+adapters/workbuddy/                      WorkBuddy 适配器（Windows / macOS / Linux，实测）
+  core.py hooks/ install.py  uninstall.py  templates/  tests/  README.md
+adapters/trae/                           Trae IDE / CLI 适配器（沙箱实测，真实宿主待验证）
+  core.py hooks/ install.py  uninstall.py  tests/  README.md
 ```
+
+每个适配器的 `core.py` 是十几行的胶水：设置自己的默认数据目录并转发到 `interject_core.core`；`hooks/interject_hook.py` 同样只做胶水，事件分发全部在 `interject_core/hooklib.py`。
 
 ## 原理（一图流）
 
@@ -63,6 +64,7 @@ adapters/workbuddy/                      WorkBuddy 适配器（Windows / macOS /
 git clone https://github.com/hhawos/interject.git && cd interject
 python adapters/workbuddy/install.py              # 写入 hooks + 技能 + 运行时 + （Windows）热键守护，删除旧 .lnk
 python adapters/workbuddy/install.py --hotkey ctrl+alt+j   # 可选：换热键（默认 Ctrl+Alt+I）
+python adapters/trae/install.py                   # Trae IDE / CLI：写入 ~/.trae/hooks.json + 运行时（重启 Trae 生效）
 ```
 
 然后：
@@ -142,13 +144,17 @@ macOS / Linux 用 `~/.workbuddy/interrupt/app/bin/interject`，或任何平台�
 
 **平台降级**：热键守护仅 Windows。macOS / Linux、或者 Windows 上找不到带 tkinter 的 Python 时，`install.py` 不报错，打印提示并降级为纯 CLI 模式（不安装守护、不删除 .lnk 之外的东西）。`--autostart` / `--no-autostart` 已废弃，只为兼容旧脚本保留，只会打印废弃提示并照常清理旧残留。
 
+### Trae IDE / CLI（已支持，真实宿主待验证）
+
+官方 hooks 文档（docs.trae.cn）确认：事件 `SessionStart` / `UserPromptSubmit` / `PreToolUse` / `PostToolUse` / `Stop` / `Notification`，stdout 支持 `hookSpecificOutput.permissionDecision: deny`、`additionalContext` 与 `decision: block`，Windows 下 hook 命令走 PowerShell。与 WorkBuddy 的差异主要有：
+
+- 全局 hooks 是独立文件 `~/.trae/hooks.json`（CN 版为 `~/.trae-cn/hooks.json`，安装器自动探测），不是 settings.json；
+- **Stop hook 受 `loop_limit`（默认 5）限制**：连续阻断 5 次后 Trae 跳过该 hook 组，Stop 边界的投递因此有次数上限；PreToolUse / PostToolUse 不受限；
+- Trae 没有 skill 目录，本适配器不装 `skills/breakin/SKILL.md`，注入文本自带完整指令。
+
+安装与验证步骤、入口、差异明细见 [`adapters/trae/README.md`](adapters/trae/README.md)。已实测的部分：hooks.json 合并/备份/回滚、PowerShell 命令构造与真实执行、CLI 与 hook 管道（单测 + 重定向 USERPROFILE 的沙箱端到端）。待验证的部分：Trae 真实触发 hook、热键弹窗的前台判定（`foreground_proc` 默认写 `Trae`，是推测值，弹窗不弹时按文档改 config.json）。
+
 ### 计划适配器（尚未实现）
-
-以下两个适配器还在规划中，本仓库尚未包含其代码；这里只写设计与依据，不代表已支持。
-
-#### Trae IDE / Trae CLI（规划中，`adapters/trae/`）
-
-Trae 的官方 hooks 体系与本项目的协议同构：事件含 `SessionStart` / `UserPromptSubmit` / `PreToolUse` / `PostToolUse` / `Stop` / `Notification`，hook 可输出 `hookSpecificOutput.additionalContext`、`permissionDecision: "deny"`、`decision: "block"` 或退出码 2，且官方支持导入 Claude Code hooks 配置（Windows 下 hook 默认走 PowerShell）。入口规划与 WorkBuddy 相同：热键弹窗 + `/breakin`——Trae 的 `UserPromptSubmit` 支持 `decision block`，空闲排队行为与 WorkBuddy 的 `/breakin` 一致；回合内热键路径的可用性取决于 Trae 自己的 UI，文档将如实标注「待实测」。
 
 #### dsh / DeepSeek Harness（规划中，`adapters/dsh/`）
 
@@ -166,7 +172,7 @@ dsh 的 Cordis waterfall 提供 `agent/pre-step` 与 `tools/pre-execute` 等可�
 - hook 每次调用是一个新 Python 进程。经 Git Bash 实测 8 次为 209–253 ms（中位 217 ms），空闲后首次最高约 0.5 s，这笔开销加到每个工具调用上。介意的话可以在 `settings.json` 里删掉 `hooks.PostToolUse`，或只在需要时安装。
 - 注入文本是提示，不是硬约束：模型偶尔会无视「立刻停」。重新插一条更明确的通常管用。
 - Windows 上依赖 Git Bash；hook 命令里写的是安装时选中的 Python 绝对路径，换 / 升级 Python 后要重跑 `install.py`。
-- 只在 WorkBuddy 桌面版 5.13.2（Windows）实测。macOS / Linux 的路径解析与命令拼接有单测，但没有在真实宿主上跑过。
+- 只在 WorkBuddy 桌面版 5.13.2（Windows）实测过真实宿主。Trae 适配器的协议、配置合并与命令构造有单测，并在重定向 USERPROFILE 的沙箱里端到端跑通（安装 → 管道实测 → 卸载），但未在真实 Trae 上验证；macOS / Linux 的路径解析与命令拼接有单测，也没有在真实宿主上跑过。
 
 ## 安全说明
 
@@ -206,11 +212,10 @@ python adapters/workbuddy/uninstall.py --purge  # 连收件箱、游标、日志
 不会。合并时保留其它所有键和 hooks；只认命令里含 `interject_hook.py` 的条目。卸载同样只删这些。
 
 **Q：怎么跑测试？**
-仓库根目录：`python -m unittest discover -s adapters/workbuddy/tests -v`。全部用临时 `INTERJECT_HOME`，不碰真实数据。
+仓库根目录：`python -m unittest discover`（跑全部：interject_core + 两个适配器）。也可以只跑一个适配器：`python -m unittest discover -s adapters/workbuddy/tests -v`、`python -m unittest discover -s adapters/trae/tests -v`。全部用临时数据目录，不碰真实数据。
 
 ## Roadmap
 
-- `adapters/trae/`：Trae IDE / Trae CLI 适配（规划中，见「计划适配器」）。
 - `adapters/dsh/`：DeepSeek Harness 插件适配（规划中，本仓库暂未包含，见「计划适配器」）。
 - 更多宿主适配：任何支持「工具前拦截 / 工具后附言 / 收尾拦截 / 用户输入」四类事件的 hooks 引擎都可以按 `adapters/workbuddy/` 的形状接入，模型侧协议（`skills/breakin/SKILL.md`）不需要改。
 
@@ -222,8 +227,8 @@ Honest scope:
 
 - A `SKILL.md` alone cannot do this. Delivery relies on host hooks (`PreToolUse` deny, `PostToolUse` additionalContext, `Stop` block, `UserPromptSubmit` keep, `SessionStart` daemon launcher).
 - It cannot interrupt a streaming response or in-progress thinking. Injections take effect at tool boundaries or before the agent ends its turn.
-- Only the WorkBuddy desktop adapter (tested on 5.13.2, Windows) ships today. The daemon and popup are Windows-only; on other platforms or without tkinter, installation degrades gracefully to CLI-only.
-- Installing edits `~/.workbuddy/settings.json` (hooks key only, backed up first, fully reversible with `uninstall.py`).
+- Two host adapters ship today: WorkBuddy desktop (tested on 5.13.2, Windows) and Trae IDE / CLI (hook pipeline, hooks.json merge and PowerShell commands are unit-tested and verified in a sandboxed end-to-end run; a real Trae host is still pending user verification, see `adapters/trae/README.md`). The daemon and popup are Windows-only; on other platforms or without tkinter, installation degrades gracefully to CLI-only. The hotkey daemon's foreground gate is parameterized per host (config.json `foreground_proc` / `foreground_title`).
+- Installing edits `~/.workbuddy/settings.json` (hooks key only, backed up first, fully reversible with `uninstall.py`) or Trae's `~/.trae/hooks.json` (CN edition: `~/.trae-cn/hooks.json`).
 
 Install: `python adapters/workbuddy/install.py`, restart WorkBuddy, then use the hotkey or `interject add "..."`. Design notes: [`docs/DESIGN.md`](docs/DESIGN.md). Tests: `python -m unittest discover -s adapters/workbuddy/tests -v`.
 

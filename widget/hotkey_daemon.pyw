@@ -24,14 +24,17 @@ for _p in (str(APP_DIR), str(WIDGET_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-import core  # noqa: E402
+try:
+    import core  # noqa: E402  (installed app dir or adapter dir glue)
+except ImportError:  # repo source layout: fall back to the shared core
+    from interject_core import core  # type: ignore  # noqa: E402
 import hotkey_popup as popup  # noqa: E402
 
 IS_WINDOWS = sys.platform.startswith("win")
 HOTKEY_ID = 1
 WM_HOTKEY = 0x0312
-WORKBUDDY_PROCESS = "workbuddy-app"
-WORKBUDDY_TITLE = "workbuddy"
+DEFAULT_FOREGROUND_PROC = "workbuddy-app"
+DEFAULT_FOREGROUND_TITLE = "workbuddy"
 
 if IS_WINDOWS:
     import ctypes.wintypes as wt
@@ -64,14 +67,37 @@ def foreground_info() -> dict:
             "process": Path(image).name if image else "", "title": title.value}
 
 
-def is_workbuddy_foreground(info: dict | None = None) -> bool:
-    """True only when WorkBuddy owns the foreground window."""
+def _host_scope() -> tuple[str, str]:
+    """(process_name, title_substring) the hotkey is honoured for.
+
+    Resolution order: INTERJECT_FOREGROUND_PROC / INTERJECT_FOREGROUND_TITLE env
+    vars, then config.json foreground_proc / foreground_title (each installer
+    writes its own host, e.g. WorkBuddy: workbuddy-app / workbuddy, Trae:
+    Trae / trae), then the WorkBuddy defaults.
+    """
+    proc = os.environ.get("INTERJECT_FOREGROUND_PROC", "").strip()
+    title = os.environ.get("INTERJECT_FOREGROUND_TITLE", "").strip()
+    if not proc or not title:
+        try:
+            cfg = core.load_config()
+        except Exception:
+            cfg = {}
+        if not proc:
+            proc = str(cfg.get("foreground_proc") or "").strip()
+        if not title:
+            title = str(cfg.get("foreground_title") or "").strip()
+    return (proc or DEFAULT_FOREGROUND_PROC, title or DEFAULT_FOREGROUND_TITLE)
+
+
+def is_host_foreground(info: dict | None = None) -> bool:
+    """True only when the configured host owns the foreground window."""
     info = foreground_info() if info is None else info
     proc = str(info.get("process") or "").strip().lower()
     if proc.endswith(".exe"):
         proc = proc[:-4]
     title = str(info.get("title") or "").strip().lower()
-    return proc == WORKBUDDY_PROCESS or WORKBUDDY_TITLE in title
+    want_proc, want_title = _host_scope()
+    return proc == want_proc.lower() or (want_title.lower() in title if want_title else False)
 
 
 def hotkey_loop(show, mods: int, vk: int) -> None:
@@ -90,7 +116,7 @@ def hotkey_loop(show, mods: int, vk: int) -> None:
                 break
             if msg.message == WM_HOTKEY and int(msg.wParam) == HOTKEY_ID:
                 info = foreground_info()
-                if not is_workbuddy_foreground(info):
+                if not is_host_foreground(info):
                     popup.widget_log({"event": "hotkey.ignored", "pid": os.getpid(),
                                       "process": info["process"], "title": info["title"][:120]})
                     continue

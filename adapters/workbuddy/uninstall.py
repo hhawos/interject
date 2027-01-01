@@ -19,8 +19,10 @@ import json
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-import install as ins  # noqa: E402
+_REPO = Path(__file__).resolve().parents[2]
+if str(_REPO) not in sys.path:
+    sys.path.insert(0, str(_REPO))
+from adapters.workbuddy import install as ins  # noqa: E402
 
 core = ins._core
 

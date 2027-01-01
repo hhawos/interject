@@ -20,14 +20,14 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 WB = HERE.parent  # adapters/workbuddy/
-sys.path.insert(0, str(WB))
+REPO = HERE.parents[2]  # repo root
 
-import core  # noqa: E402
-import install as installer  # noqa: E402
+from adapters.workbuddy import core  # noqa: E402
+from adapters.workbuddy import install as installer  # noqa: E402
 
-DAEMON = WB / "widget" / "hotkey_daemon.pyw"
-LAUNCHER = WB / "bin" / "start_hotkey_daemon.py"
-CLI = WB / "bin" / "interject.py"
+DAEMON = REPO / "widget" / "hotkey_daemon.pyw"
+LAUNCHER = REPO / "bin" / "start_hotkey_daemon.py"
+CLI = REPO / "bin" / "interject.py"
 PY = sys.executable
 IS_WIN = sys.platform.startswith("win")
 
@@ -112,7 +112,7 @@ class TestForegroundScope(TempHome):
                 ({"process": "", "title": ""}, False),
             ):
                 daemon.foreground_info = lambda i=info: i
-                self.assertEqual(daemon.is_workbuddy_foreground(), expected, info)
+                self.assertEqual(daemon.is_host_foreground(), expected, info)
         finally:
             daemon.foreground_info = orig
 

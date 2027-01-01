@@ -4,8 +4,9 @@
     python install.py [--hotkey ctrl+alt+j]
 
 Idempotent. What it does:
-  1. copies the runtime (core.py, hook, CLI, and on Windows the popup + hotkey
-     daemon) to ~/.workbuddy/interrupt/app/ and creates the data files there
+  1. copies the runtime (interject_core package, glue core.py, hook, CLI, and
+     on Windows the popup + hotkey daemon) to ~/.workbuddy/interrupt/app/ and
+     creates the data files there
   2. copies skills/breakin/SKILL.md to ~/.workbuddy/skills/breakin/ and removes
      the old ~/.workbuddy/skills/interrupt/ when it belongs to this plugin
   3. merges 5 hook entries (PreToolUse / PostToolUse / Stop / UserPromptSubmit /
@@ -29,7 +30,9 @@ Platform notes:
   * The popup (hotkey or `interject popup`) needs Windows + a Python with
     tkinter. Without it install still succeeds; only the CLI is available.
 
-Data dir: ~/.workbuddy/interrupt (override with INTERJECT_HOME).
+Data dir: ~/.workbuddy/interrupt. The INTERJECT_HOME env var overrides it
+globally (shared with other hosts); the Trae adapter defaults to
+~/.trae/interrupt instead.
 WorkBuddy reads ~/.workbuddy/settings.json at process start, so restart
 WorkBuddy (fully quit from the tray, then reopen) after installing.
 """
@@ -44,19 +47,45 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-MARKER = "interject_hook.py"  # our 4 turn-boundary hook commands contain this
-DAEMON_MARKER = "start_hotkey_daemon.py"  # our SessionStart hook command
-HOOK_EVENTS = ("PreToolUse", "PostToolUse", "Stop", "UserPromptSubmit", "SessionStart")
-HOOK_TIMEOUT_S = 10
-SESSION_HOOK_TIMEOUT_S = 5
-DEFAULT_HOTKEY = "ctrl+alt+i"
+_REPO = Path(__file__).resolve().parents[2]
+if str(_REPO) not in sys.path:
+    sys.path.insert(0, str(_REPO))
+from adapters.workbuddy import core as _core  # noqa: E402
+from interject_core import hookconfig as _hc  # noqa: E402
+from interject_core import runtime as _rt  # noqa: E402
+
+MARKER = _hc.MARKER
+DAEMON_MARKER = _hc.DAEMON_MARKER
+HOOK_EVENTS = _hc.HOOK_EVENTS
+HOOK_TIMEOUT_S = _hc.HOOK_TIMEOUT_S
+SESSION_HOOK_TIMEOUT_S = _hc.SESSION_HOOK_TIMEOUT_S
+DEFAULT_HOTKEY = _hc.DEFAULT_HOTKEY
+VERSION = "1.3.0"
 SHORTCUT_NAME = "Interject 插话.lnk"
 LEGACY_TASK_NAME = "InterjectWidget"
 CREATE_NO_WINDOW = 0x08000000
-VERSION = "1.2.0"
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-import core as _core  # noqa: E402
+# WorkBuddy-specific: the hotkey daemon only fires while WorkBuddy is foreground.
+FOREGROUND_PROC = "workbuddy-app"
+FOREGROUND_TITLE = "workbuddy"
+
+# re-exported shared helpers (tests and uninstall.py import them from here)
+strip_our_hooks = _hc.strip_our_hooks
+is_our_hook = _hc.is_our_hook
+our_hooks = _hc.our_hooks
+merged_hooks = _hc.merged_hooks
+_canon = _hc.canon
+find_python = _rt.find_python
+pythonw_of = _rt.pythonw_of
+widget_available = _rt.widget_available
+is_windows = _rt.is_windows
+render_text = _rt.render_text
+_write = _rt.write_text
+_copy = _rt.copy_file
+
+
+def build_shortcut_hotkey(spec: str) -> str:
+    return _rt.build_shortcut_hotkey(spec, _core.parse_hotkey)
 
 
 # ------------------------------------------------------------------ paths
@@ -159,97 +188,7 @@ def hooks_log() -> Path:
     return data_root() / "install.log"
 
 
-def is_windows() -> bool:
-    return sys.platform.startswith("win")
-
-
-# ------------------------------------------------------------------ python discovery
-
-def _tk_available(exe: str) -> bool:
-    try:
-        r = subprocess.run([exe, "-c", "import tkinter"], capture_output=True, timeout=20)
-        return r.returncode == 0
-    except Exception:
-        return False
-
-
-def _candidates() -> list[Path]:
-    out: list[Path] = []
-    raw = (
-        os.environ.get("INTERJECT_PYTHON", ""),
-        sys.executable,
-        shutil.which("python3") or "",
-        shutil.which("python") or "",
-    )
-    for c in raw:
-        if not c:
-            continue
-        p = Path(c)
-        try:
-            if p.is_file() and p not in out:
-                out.append(p)
-        except OSError:
-            continue
-    return out
-
-
-_PY_CACHE: dict[bool, str | None] = {}
-
-
-def find_python(need_tk: bool = False) -> str | None:
-    """Interpreter for the hook (need_tk=False) or the hotkey widget (need_tk=True).
-
-    Returns None when need_tk=True and no interpreter has tkinter, so the caller
-    degrades to CLI-only mode instead of failing the install.
-    """
-    key = bool(need_tk)
-    if key in _PY_CACHE:
-        return _PY_CACHE[key]
-    chosen: str | None = None
-    for c in _candidates():
-        if need_tk and not _tk_available(str(c)):
-            continue
-        chosen = str(c)
-        break
-    if chosen is None and not need_tk:
-        chosen = sys.executable
-    _PY_CACHE[key] = chosen
-    return chosen
-
-
-def pythonw_of(py: str) -> str:
-    p = Path(py)
-    w = p.with_name("pythonw.exe")
-    return str(w) if w.is_file() else py
-
-
-def widget_available(platform_name: str, tk_python: str | None) -> bool:
-    """The popup is Windows-only and needs a Python with tkinter."""
-    return platform_name.startswith("win") and bool(tk_python)
-
-
 # ------------------------------------------------------------------ hotkey
-
-def build_shortcut_hotkey(spec: str) -> str:
-    """'ctrl+alt+i' -> 'CTRL+ALT+I'. Pure; validates a hotkey spec for config.json."""
-    _mods, vk = _core.parse_hotkey(spec)
-    parts = [p.strip().lower() for p in (spec or "").replace(" ", "").split("+") if p.strip()]
-    mods: list[str] = []
-    for p in parts:
-        if p in ("ctrl", "control"):
-            name = "CTRL"
-        elif p == "alt":
-            name = "ALT"
-        elif p == "shift":
-            name = "SHIFT"
-        else:
-            continue
-        if name not in mods:
-            mods.append(name)
-    key = chr(vk) if vk < 0x70 else f"F{vk - 0x70 + 1}"
-    ordered = [m for m in ("CTRL", "ALT", "SHIFT") if m in mods]
-    return "+".join(ordered + [key])
-
 
 def _system32(name: str) -> str:
     root = os.environ.get("SystemRoot") or r"C:\Windows"
@@ -268,6 +207,30 @@ def save_hotkey(spec: str) -> None:
         obj = {}
     obj["hotkey"] = spec
     _core._atomic_write(p, json.dumps(obj, ensure_ascii=False, indent=2) + "\n")
+
+
+def ensure_foreground_config() -> None:
+    """Record the foreground-scope process / title in config.json if missing.
+
+    The hotkey daemon reads these keys (env INTERJECT_FOREGROUND_PROC /
+    INTERJECT_FOREGROUND_TITLE override) so the popup only fires in WorkBuddy.
+    """
+    p = data_root() / _core.CONFIG
+    try:
+        obj = json.loads(p.read_text(encoding="utf-8"))
+        if not isinstance(obj, dict):
+            obj = {}
+    except (OSError, ValueError):
+        obj = {}
+    changed = False
+    if not obj.get("foreground_proc"):
+        obj["foreground_proc"] = FOREGROUND_PROC
+        changed = True
+    if not obj.get("foreground_title"):
+        obj["foreground_title"] = FOREGROUND_TITLE
+        changed = True
+    if changed:
+        _core._atomic_write(p, json.dumps(obj, ensure_ascii=False, indent=2) + "\n")
 
 
 def resolve_hotkey(arg: str | None) -> str:
@@ -346,15 +309,6 @@ def cleanup_legacy() -> list[str]:
 
 # ------------------------------------------------------------------ hook command
 
-def _shq(s: str) -> str:
-    """Single-quote one argument for a POSIX shell (Git Bash on Windows)."""
-    return "'" + s.replace("'", "'\\''") + "'"
-
-
-def _posix_path(p) -> str:
-    return str(p).replace("\\", "/")
-
-
 def build_hook_command(python_exe, hook_script) -> str:
     """Pure function: the Git Bash command WorkBuddy runs for every turn-boundary hook.
 
@@ -362,88 +316,20 @@ def build_hook_command(python_exe, hook_script) -> str:
     apostrophes survive. Always ends with `exit 0` so a broken hook can never
     block tools.
     """
-    return _shell_python_cmd(python_exe, hook_script)
+    py = _rt.sh_quote(_rt.posix_path(python_exe))
+    sc = _rt.sh_quote(_rt.posix_path(hook_script))
+    return f'P={py}; [ -x "$P" ] || P=python; "$P" -S {sc} 2>/dev/null; exit 0'
 
 
 def build_session_start_command(python_exe, launcher_script) -> str:
     """Pure function: the Git Bash command WorkBuddy runs on SessionStart."""
-    return _shell_python_cmd(python_exe, launcher_script)
+    return build_hook_command(python_exe, launcher_script)
 
 
-def _shell_python_cmd(python_exe, script) -> str:
-    py = _shq(_posix_path(python_exe))
-    sc = _shq(_posix_path(script))
-    return f'P={py}; [ -x "$P" ] || P=python; "$P" -S {sc} 2>/dev/null; exit 0'
-
-
-def build_posix_cli_wrapper(python_exe, cli_script) -> str:
-    """Pure function: POSIX sh wrapper for the CLI, rendered to app/bin/interject."""
-    return f"#!/bin/sh\nexec {_shq(_posix_path(python_exe))} {_shq(_posix_path(cli_script))} \"$@\"\n"
+build_posix_cli_wrapper = _rt.build_posix_cli_wrapper
 
 
 # ------------------------------------------------------------------ settings merge
-
-def is_our_hook(h) -> bool:
-    if not isinstance(h, dict):
-        return False
-    cmd = str(h.get("command", ""))
-    return MARKER in cmd or DAEMON_MARKER in cmd
-
-
-def strip_our_hooks(hooks_obj) -> tuple[dict, int]:
-    """Remove our hook entries from a settings 'hooks' object. Returns (clean, removed)."""
-    if not isinstance(hooks_obj, dict):
-        return {}, 0
-    clean: dict = {}
-    removed = 0
-    for ev, groups in hooks_obj.items():
-        if not isinstance(groups, list):
-            clean[ev] = groups
-            continue
-        new_groups = []
-        for g in groups:
-            if isinstance(g, dict) and isinstance(g.get("hooks"), list):
-                keep = [h for h in g["hooks"] if not is_our_hook(h)]
-                removed += len(g["hooks"]) - len(keep)
-                if keep:
-                    ng = dict(g)
-                    ng["hooks"] = keep
-                    new_groups.append(ng)
-            else:
-                new_groups.append(g)
-        if new_groups:
-            clean[ev] = new_groups
-    return clean, removed
-
-
-def our_hooks(cmd: str, session_cmd: str | None = None) -> dict:
-    def entry(timeout: int = HOOK_TIMEOUT_S):
-        return [{"type": "command", "command": cmd, "timeout": timeout}]
-
-    return {
-        "PreToolUse": [{"matcher": "*", "hooks": entry()}],
-        "PostToolUse": [{"matcher": "*", "hooks": entry()}],
-        "Stop": [{"hooks": entry()}],
-        "UserPromptSubmit": [{"hooks": entry()}],
-        "SessionStart": [{"hooks": [{"type": "command", "command": session_cmd or cmd,
-                                     "timeout": SESSION_HOOK_TIMEOUT_S}]}],
-    }
-
-
-def merged_hooks(existing_hooks, cmd: str, session_cmd: str | None = None) -> dict:
-    clean, _ = strip_our_hooks(existing_hooks)
-    out = dict(clean)
-    for ev, groups in our_hooks(cmd, session_cmd).items():
-        cur = out.get(ev, [])
-        if not isinstance(cur, list):
-            raise RuntimeError(f"settings.json hooks.{ev} 不是数组，拒绝改写，请手动检查")
-        out[ev] = list(cur) + groups
-    return out
-
-
-def _canon(obj) -> str:
-    return json.dumps(obj, ensure_ascii=False, sort_keys=True)
-
 
 def backup_settings() -> Path | None:
     p = settings_path()
@@ -495,30 +381,21 @@ def log_line(rec: dict) -> None:
 
 # ------------------------------------------------------------------ install steps
 
-def _copy(src: Path, dst: Path) -> None:
-    if not src.is_file():
-        raise FileNotFoundError(f"缺少源文件 {src}")
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    if dst.exists() and dst.resolve() == src.resolve():
-        return
-    shutil.copy2(src, dst)
-
-
-def render_text(tmpl: Path, mapping: dict) -> str:
-    text = tmpl.read_text(encoding="utf-8")
-    for k, v in mapping.items():
-        text = text.replace("{{" + k + "}}", str(v))
-    return text
-
-
-def _write(path: Path, text: str, newline: str = "\n") -> str:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8", newline=newline)
-    return str(path)
+def _copy_tree(src: Path, dst: Path) -> None:
+    """Copy a package directory recursively, skipping __pycache__."""
+    if not src.is_dir():
+        raise FileNotFoundError(f"缺少源目录 {src}")
+    for p in sorted(src.rglob("*")):
+        if p.is_dir():
+            continue
+        if "__pycache__" in p.parts:
+            continue
+        _copy(p, dst / p.relative_to(src))
 
 
 def install_runtime() -> dict:
     r = repo_root()
+    repo = r.parent.parent  # repo/adapters/workbuddy -> repo
     app = app_dir()
     py_hook = find_python(need_tk=False) or sys.executable
     py_ui = find_python(need_tk=True) if is_windows() else None
@@ -528,16 +405,17 @@ def install_runtime() -> dict:
     files = [
         (r / "core.py", app / "core.py"),
         (r / "hooks" / "interject_hook.py", app / "hooks" / "interject_hook.py"),
-        (r / "bin" / "interject.py", app / "bin" / "interject.py"),
+        (repo / "bin" / "interject.py", app / "bin" / "interject.py"),
     ]
     if widget_ok:
-        files.append((r / "widget" / "hotkey_popup.pyw", app / "widget" / "hotkey_popup.pyw"))
-        files.append((r / "widget" / "hotkey_daemon.pyw", app / "widget" / "hotkey_daemon.pyw"))
-        files.append((r / "bin" / "start_hotkey_daemon.py", app / "bin" / "start_hotkey_daemon.py"))
+        files.append((repo / "widget" / "hotkey_popup.pyw", app / "widget" / "hotkey_popup.pyw"))
+        files.append((repo / "widget" / "hotkey_daemon.pyw", app / "widget" / "hotkey_daemon.pyw"))
+        files.append((repo / "bin" / "start_hotkey_daemon.py", app / "bin" / "start_hotkey_daemon.py"))
     if (r / "README.md").is_file():
         files.append((r / "README.md", app / "README.md"))
     for src, dst in files:
         _copy(src, dst)
+    _copy_tree(repo / "interject_core", app / "interject_core")
 
     mapping = {"PYTHON": py_hook, "PYTHONW": pyw_ui or "", "APP": str(app)}
     rendered: list[str] = []
@@ -557,17 +435,8 @@ def install_runtime() -> dict:
             pass
 
     # data files (never overwrite existing ones)
-    d = data_root()
-    d.mkdir(parents=True, exist_ok=True)
-    for name, content in (("inbox.jsonl", ""), ("events.log", ""),
-                          ("cursor.json", json.dumps({"version": 1, "voided": [], "deleted": [], "sessions": {}},
-                                                     ensure_ascii=False, indent=1))):
-        p = d / name
-        if not p.exists():
-            p.write_text(content, encoding="utf-8", newline="\n")
-    cfg = d / "config.json"
-    if not cfg.exists():
-        cfg.write_text(json.dumps({"hotkey": DEFAULT_HOTKEY}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
+    _rt.create_data_files(data_root(), DEFAULT_HOTKEY)
+    ensure_foreground_config()
 
     return {"hook_python": py_hook, "widget_python": py_ui, "widget_pythonw": pyw_ui,
             "widget_ok": widget_ok, "hook_path": str(app / "hooks" / "interject_hook.py"),

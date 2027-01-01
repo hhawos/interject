@@ -16,10 +16,9 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 WB = HERE.parent  # adapters/workbuddy/
-sys.path.insert(0, str(WB))
 
-import core  # noqa: E402
-import install as installer  # noqa: E402
+from adapters.workbuddy import core  # noqa: E402
+from adapters.workbuddy import install as installer  # noqa: E402
 
 
 class TestBuildHookCommand(unittest.TestCase):

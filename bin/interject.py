@@ -17,9 +17,12 @@ import subprocess
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # app/ dir -> core.py
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # installed app dir -> glue core.py
 
-import core  # noqa: E402
+try:
+    import core  # noqa: E402  (installed app dir or adapter dir glue)
+except ImportError:  # repo source layout: fall back to the shared core
+    from interject_core import core  # type: ignore  # noqa: E402
 
 DETACHED_PROCESS = 0x00000008
 CREATE_NEW_PROCESS_GROUP = 0x00000200

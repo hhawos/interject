@@ -1,6 +1,6 @@
 # interject 设计说明：协议与生命周期
 
-本文说明 interject 的数据模型、投递协议、边界条件和已知取舍。实现见 `adapters/workbuddy/`（WorkBuddy 桌面端适配）。
+本文说明 interject 的数据模型、投递协议、边界条件和已知取舍。实现见 `interject_core/`（宿主无关核心包）与 `adapters/workbuddy/`、`adapters/trae/`（宿主胶水与安装器）。
 
 ## 1. 问题与约束
 
@@ -16,7 +16,7 @@
 
 ## 2. 数据模型
 
-数据目录：`~/.workbuddy/interrupt`（环境变量 `INTERJECT_HOME` 可覆盖；`core.data_dir()` 是唯一解析点，hook、CLI、弹窗、安装器共用）。
+数据目录：默认按宿主区分（WorkBuddy `~/.workbuddy/interrupt`、Trae `~/.trae/interrupt`，由各适配器胶水在 import 时声明；都没有时回退 `~/.interject/interrupt`）。环境变量 `INTERJECT_HOME` 可全局覆盖（所有宿主共用这一个变量；默认值分宿主，不会串数据）。`core.data_dir()` 是唯一解析点，hook、CLI、弹窗、安装器共用。
 
 ### inbox.jsonl
 
@@ -80,7 +80,7 @@ WorkBuddy 的 `SessionStart` hook 调用 `bin/start_hotkey_daemon.py`：检查 `
 
 1. 抢两个命名互斥量 `Local\interject_daemon_<数据目录 sha1 前 12 位>`（单实例）与 `Local\interject_popup_<同前缀>`（与一次性弹窗互斥）；拿不到则记日志并退出码 0。写 `daemon.pid` 与 `widget.pid`。
 2. 一次性创建隐藏 Tk root 与可复用的 `PopupUI`（定义在 `hotkey_popup.pyw`，一次性弹窗入口 `hotkey_popup.main()` 复用同一实现）：顶层置顶面板，上方是当前会话最近 7 条插话的可滚动列表（`[来源|状态] 时间 摘要`），下方是原输入框（自动聚焦、显示当前会话待消费条数）。记 `hotkey.daemon.ready`，进入 `root.mainloop()` 待命。
-3. 独立线程 `RegisterHotKey(None, 1, MOD_CONTROL|MOD_ALT, VK_I)` + `GetMessageW` 循环。收到热键时先做前台判定：`GetForegroundWindow()` → `GetWindowThreadProcessId` → `core.process_image()` 取进程名，等于 `WorkBuddy-app`（大小写不敏感）或窗口标题包含 `WorkBuddy` 才放行；否则记 `hotkey.ignored` 并忽略（不弹窗，也不吞别的软件的按键）。放行则记 `hotkey.pressed`（带 `ts_epoch`），经 `root.after(0, ...)` 切回 Tk 主线程调用 `ui.show()`，记 `popup.shown`（带 `ts_epoch`）。注册失败（热键被占用）或非 Windows / 缺 tkinter 时优雅退出并记日志，CLI 与 `interject popup` 仍可用。
+3. 独立线程 `RegisterHotKey(None, 1, MOD_CONTROL|MOD_ALT, VK_I)` + `GetMessageW` 循环。收到热键时先做前台判定：`GetForegroundWindow()` → `GetWindowThreadProcessId` → `core.process_image()` 取进程名，等于 `foreground_proc`（解析顺序：env `INTERJECT_FOREGROUND_PROC` → config.json → 默认 `workbuddy-app`；Trae 安装器写 `Trae`）或窗口标题包含 `foreground_title`（env `INTERJECT_FOREGROUND_TITLE` → config.json → 默认 `workbuddy`；Trae 写 `trae`）才放行；否则记 `hotkey.ignored` 并忽略（不弹窗，也不吞别的软件的按键）。放行则记 `hotkey.pressed`（带 `ts_epoch`），经 `root.after(0, ...)` 切回 Tk 主线程调用 `ui.show()`，记 `popup.shown`（带 `ts_epoch`）。注册失败（热键被占用）或非 Windows / 缺 tkinter 时优雅退出并记日志，CLI 与 `interject popup` 仍可用。
 4. 列表只读 `inbox.jsonl` + `cursor.json`，按会话隔离，新对话不显示旧对话历史。当前会话只认 `events.log` 最近一条带 `session_id` 且距今不超过 120 秒的事件，否则留空未归属。列表保留 `owner_session ∈ {None, sid}` 且 `id ∉ deleted` 的条目；`id ∈ voided` 标「已作废」、`id ∈ sessions[sid].consumed` 标「已消费」，两者用 Tk `overstrike=True` 加删除线并灰显，其余标「待消费」正常高亮。三种状态的正文 Label 都可点击：取 `inbox.jsonl` 原始条目的完整 `text`（不是截断 `summary`）填入输入框、聚焦并全选，记 `popup.recycle`（带 `status` 与 `removed`）；仅 `status == "pending"` 调用 `delete_entry` 写 `deleted` 和 `voided`、记 `popup.delete` 并刷新列表移除该行，`consumed` / `voided` 只回填，`cursor.json` 不变，划掉的行继续留着。每条右侧 `×` 在任何状态都调用 `delete_entry`、记 `popup.delete` 与 `popup.delete.click`，不碰输入框。回填后按 `Enter` 以新 id 写入一条新插话，原 id 永不复活；`Enter` → `add_interjection(text, source="hotkey", sid=当前会话)` 写 `inbox.jsonl` → `ui.hide()` 隐藏弹窗、刷新列表、守护继续待命；`Esc` → 隐藏继续待命；空白回车不写、窗口留着；列表 UI 初始化失败时降级为只有输入框；
 5. `finally`：删自己的 `daemon.pid` / `widget.pid`、关两个互斥量、记 `hotkey.daemon.exit`。崩溃时操作系统自动释放互斥量，stale pid 不阻塞下次启动。
 
@@ -150,12 +150,12 @@ CLI 侧对应 `interject daemon start|stop|status`、`interject popup`（daemon 
 
 ### 宿主入口矩阵
 
-各宿主提供的事件点与 UI 限制不同，入口的可用时机也不同。WorkBuddy 已支持；Trae 与 dsh 为规划中的适配器（`adapters/trae/`、`adapters/dsh/`，尚未实现），下表只写设计与依据。
+各宿主提供的事件点与 UI 限制不同，入口的可用时机也不同。WorkBuddy 与 Trae 已支持（Trae 待真实宿主验证）；dsh 为规划中的适配器（`adapters/dsh/`，尚未实现），下表如实标注验证状态。
 
 | 宿主 | 拦截点 / 注入机制 | UI 限制 | 状态 |
 | --- | --- | --- | --- |
-| WorkBuddy 桌面 5.13.2 | 工具边界：`PreToolUse` deny / `PostToolUse` additionalContext / `Stop` block；`UserPromptSubmit` block 用于 `/breakin` 空闲排队 | 回合进行中（聊天期间）禁用一切斜杠命令（toast「聊天期间无法使用 Breakin」），消息不提交、hook 不触发；这是 UI 层规则，hooks 绕不过。回合内唯一入口是热键弹窗（预热守护约 30ms） | 已支持 |
-| Trae IDE / CLI | hooks 体系同构：`SessionStart` / `UserPromptSubmit` / `PreToolUse` / `PostToolUse` / `Stop` / `Notification`；输出 `hookSpecificOutput.additionalContext`、`permissionDecision: deny`、`decision: block`、退出码 2；官方支持导入 Claude Code hooks 配置，Windows 下 hook 默认走 PowerShell。`/breakin` 用 `UserPromptSubmit` block 空闲排队，同 WorkBuddy | 回合内热键路径的可用性取决于 Trae 实际 UI，待实测 | 规划 |
+| WorkBuddy 桌面 5.13.2 | 工具边界：`PreToolUse` deny / `PostToolUse` additionalContext / `Stop` block；`UserPromptSubmit` block 用于 `/breakin` 空闲排队 | 回合进行中（聊天期间）禁用一切斜杠命令（toast「聊天期间无法使用 Breakin」），消息不提交、hook 不触发；这是 UI 层规则，hooks 绕不过。回合内唯一入口是热键弹窗（预热守护约 30ms） | 已支持（5.13.2 / Windows 实测） |
+| Trae IDE / CLI | hooks 体系同构（官方文档 docs.trae.cn 核实）：`SessionStart` / `UserPromptSubmit` / `PreToolUse` / `PostToolUse` / `Stop` / `Notification`；输出 `hookSpecificOutput.additionalContext`、`permissionDecision: deny`、`decision: block`，支持退出码 2。差异：全局 hooks 是 `~/.trae/hooks.json`（CN 版 `~/.trae-cn/hooks.json`）；**Stop 受 `loop_limit`（默认 5）限制**，连续阻断 5 次后跳过该 hook 组；Windows 下 hook 命令走 PowerShell（安装器生成 `$P='…'; if (-not (Test-Path $P)) { $P='python' }; & $P -S '…' 2>$null; exit 0`）；无 skill 目录，不安装 SKILL.md，注入文本自带协议。`/breakin` 用 `UserPromptSubmit` block 空闲排队，同 WorkBuddy | 回合内热键路径的可用性取决于 Trae 实际 UI，待实测；热键前台判定默认进程名 `Trae` / 标题 `trae`（config.json `foreground_proc` / `foreground_title`，推测值，弹窗不弹时按适配器 README 调整） | 已支持（协议/合并/命令构造单测 + 沙箱端到端实测；**真实 Trae 宿主待用户验证**） |
 | dsh / DeepSeek Harness | Cordis waterfall：`agent/pre-step`、`tools/pre-execute` 可拦截；原生 steering——`agent.steer()` 把输入驱动回正在进行的回合，步间 drain steering 队列，可在步间直接注入，不必依赖工具边界 deny | 无已知斜杠命令限制；入口规划为热键弹窗 + CLI +（可选）dsh 侧命令 | 规划 |
 
 ## 4. 生命周期
