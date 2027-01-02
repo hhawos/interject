@@ -77,9 +77,11 @@ def main() -> int:
         _log({"event": "hotkey.daemon.launcher.already", "pid": core.live_pid(core.DAEMON_PID),
               "ms": round((time.monotonic() - t0) * 1000, 1)})
         return 0
-    script = core.daemon_script_path()
-    if not script.is_file():
-        _log({"event": "hotkey.daemon.launcher.missing", "path": str(script)})
+    script, probed = core.resolve_widget_script(core.DAEMON_MARKER, "INTERJECT_DAEMON_SCRIPT")
+    if script is None:
+        _log({"event": "hotkey.daemon.launcher.missing",
+              "env": os.environ.get("INTERJECT_DAEMON_SCRIPT", ""),
+              "candidates": [str(p) for p in probed]})
         return 0
     try:
         p = subprocess.Popen(

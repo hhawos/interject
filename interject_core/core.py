@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import tempfile
 import time
 import uuid
@@ -568,8 +569,31 @@ def find_pids(marker: str) -> list[int]:
     return out
 
 
+try:
+    from . import runtime as _runtime
+except ImportError:  # core.py copied flat, without package context
+    import runtime as _runtime  # type: ignore
+
+
+def resolve_widget_script(marker: str, env_var: str) -> tuple[Path | None, list[Path]]:
+    """Resolve a widget/ script across install layouts (see runtime.resolve_script).
+
+    The launcher script dir comes from sys.argv[0], which is the running entry
+    point (bin/start_hotkey_daemon.py, bin/interject.py, a .pyw, or an installer).
+    Returns (first existing path or None, every probed candidate).
+    """
+    launcher_dir: Path | None = None
+    if sys.argv and sys.argv[0]:
+        try:
+            launcher_dir = Path(sys.argv[0]).resolve().parent
+        except OSError:
+            launcher_dir = None
+    return _runtime.resolve_script(marker, app_dir(), launcher_dir, env_var)
+
+
 def popup_script_path() -> Path:
-    return app_dir() / "widget" / POPUP_MARKER
+    p, _ = resolve_widget_script(POPUP_MARKER, "INTERJECT_POPUP_SCRIPT")
+    return p if p is not None else app_dir() / "widget" / POPUP_MARKER
 
 
 def process_image(pid: int) -> str:
@@ -656,7 +680,8 @@ def parse_hotkey(spec: str) -> tuple[int, int]:
 
 
 def daemon_script_path() -> Path:
-    return app_dir() / "widget" / DAEMON_MARKER
+    p, _ = resolve_widget_script(DAEMON_MARKER, "INTERJECT_DAEMON_SCRIPT")
+    return p if p is not None else app_dir() / "widget" / DAEMON_MARKER
 
 
 def _mutex_name(prefix: str) -> str:

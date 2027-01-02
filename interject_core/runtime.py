@@ -133,6 +133,54 @@ def build_posix_cli_wrapper(python_exe, cli_script) -> str:
     return f"#!/bin/sh\nexec {sh_quote(posix_path(python_exe))} {sh_quote(posix_path(cli_script))} \"$@\"\n"
 
 
+def resolve_script(
+    filename: str,
+    package_dir: Path,
+    launcher_dir: Path | None,
+    env_var: str,
+) -> tuple[Path | None, list[Path]]:
+    """Locate a runtime script (e.g. widget/hotkey_daemon.pyw) across install layouts.
+
+    Installs come in several shapes (repo top-level bin/ + widget/, installed app/
+    with bin/ widget/ interject_core/ as siblings, widget bundled inside the
+    package), so no single relative path is reliable. Probes in order and returns
+    the first existing file:
+      1. $env_var (explicit override, highest priority),
+      2. launcher_dir/../filename and launcher_dir/../../filename,
+      3. package_dir/widget/filename and package_dir/../widget/filename,
+      4. python exe dir/../filename.
+    When none exists, one last glob pass searches the app tree (package_dir's
+    parent, two directory levels deep) for filename. Returns (path or None,
+    every probed path) so callers can log diagnostics instead of failing silently.
+    """
+    rel = Path("widget") / filename
+    bases: list[Path] = []
+    if launcher_dir is not None:
+        bases += [launcher_dir.parent, launcher_dir.parent.parent]
+    bases += [package_dir, package_dir.parent, Path(sys.executable).parent.parent]
+    probed: list[Path] = []
+    override = os.environ.get(env_var, "").strip()
+    if override:
+        p = Path(override)
+        probed.append(p)
+        if p.is_file():
+            return p, probed
+    for b in bases:
+        p = b / rel
+        if p in probed:
+            continue
+        probed.append(p)
+        if p.is_file():
+            return p, probed
+    root = package_dir.parent
+    for pat in ("widget/" + filename, "*/widget/" + filename, "*/*/widget/" + filename):
+        for hit in sorted(root.glob(pat)):
+            if hit.is_file():
+                probed.append(hit)
+                return hit, probed
+    return None, probed
+
+
 def create_data_files(data_root: Path, default_hotkey: str) -> None:
     """Create the inbox / cursor / config data files; never overwrite existing ones."""
     data_root.mkdir(parents=True, exist_ok=True)

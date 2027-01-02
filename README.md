@@ -123,7 +123,7 @@ WorkBuddy 桌面端（5.13.2 实测）在 agent 回合进行中（聊天期间�
 - 面板上方是当前会话最近 7 条插话列表（`[来源|待消费/已消费/已作废] 时间 摘要`），新对话不显示旧对话历史，已消费与历史已作废条目加删除线并灰显；三种状态（待消费 / 已消费 / 已作废）的行都支持点正文，把该条的**完整原文**回填到下方输入框（聚焦并全选，方便改写或直接回车）。待消费行点正文同时把原条目写进 `cursor.json` 的 `deleted` 与 `voided` 并立即从列表移除（移动语义，未消费即回填并移走）；已消费与已作废行点正文只回填，原条目保留在列表里继续划掉，`cursor.json` 一字不改。右侧 `×` 对任何状态都执行删除（写 `deleted` 与 `voided`、行消失），不动输入框。回填后按 `Enter` 是用新 id 写入一条新插话（当前会话、待消费），已消费/已作废的旧行仍留在列表划掉，待消费的旧行已移走。下方输入框显示当前会话「待消费 N 条」。`Enter` 把文本连同当前会话 id 写进 `inbox.jsonl`（`source="hotkey"`）后**隐藏弹窗、刷新列表、进程继续待命**；空闲时会话 id 留空，由下一次 hook 认领；`Esc` 隐藏继续待命；空白回车不写、窗口留着。
 - 单实例：守护持有 `Local\interject_daemon_<数据目录哈希>` 与 `Local\interject_popup_<哈希>` 两个命名互斥量，第二个守护直接退出；写 `daemon.pid` 与 `widget.pid`，退出时清理。stale pid 不阻塞重启。
 - 改热键：`python install.py --hotkey ctrl+alt+j`（写回 `config.json` 并重启守护），或编辑 `config.json` 的 `"hotkey"` 后重跑 `install.py`；也可用 `INTERJECT_HOTKEY` 环境变量临时覆盖。支持 `CTRL` / `ALT` / `SHIFT` + 字母 / 数字 / F1–F12，至少要有一个 CTRL 或 ALT。
-- 热键没反应：先 `interject daemon status` 看守护是否在跑、`widget.log` 尾部是否有 `hotkey.daemon.ready` / `hotkey.ignored` / `hotkey.daemon.register_failed`；`interject daemon start` 可手动拉起，`interject popup` / `interject add` 永远可用。旧 `Interject 插话.lnk` 由安装器删除，避免占用同一热键。
+- 热键没反应：先 `interject daemon status` 看守护是否在跑、`widget.log` 尾部是否有 `hotkey.daemon.ready` / `hotkey.ignored` / `hotkey.daemon.register_failed`，以及 `hotkey.daemon.launcher.*`（守护没被 SessionStart 拉起时看这里，`launcher.missing` 会列出所有探测过的候选路径）；`interject daemon start` 可手动拉起，`interject popup` / `interject add` 永远可用；仍报 `launcher.missing` 时，可用环境变量 `INTERJECT_DAEMON_SCRIPT` 显式指定 `hotkey_daemon.pyw` 的绝对路径。旧 `Interject 插话.lnk` 由安装器删除，避免占用同一热键。
 
 **CLI（全平台）**
 
@@ -206,7 +206,7 @@ python adapters/workbuddy/uninstall.py --purge  # 连收件箱、游标、日志
 插话没写进收件箱（`interject list` 看），或者写插话的会话不是主会话（日志里看 `skip_subagent`）。给主会话换了自定义 agent 名的话，在 `config.json` 加 `"main_agent_types": ["你的名字", "cli"]`。
 
 **Q：按热键没反应？**
-先跑 `interject daemon status`：守护没在跑就 `interject daemon start`，或重开 WorkBuddy 让 `SessionStart` 拉起。再看 `widget.log` 尾部：`hotkey.daemon.ready` 表示已待命，`hotkey.ignored` 表示按下时 WorkBuddy 不在前台，`hotkey.daemon.register_failed` 表示热键被别的程序占用（改 `config.json` 后重跑 `install.py`）。`interject popup` 与 `interject add "…"` 永远可用。
+先跑 `interject daemon status`：守护没在跑就 `interject daemon start`，或重开 WorkBuddy 让 `SessionStart` 拉起。再看 `widget.log` 尾部：`hotkey.daemon.ready` 表示已待命，`hotkey.ignored` 表示按下时 WorkBuddy 不在前台，`hotkey.daemon.register_failed` 表示热键被别的程序占用（改 `config.json` 后重跑 `install.py`）；守护没起来时查 `hotkey.daemon.launcher.*` 事件（`launcher.missing` 列出所有探测过的候选路径），仍找不到可用环境变量 `INTERJECT_DAEMON_SCRIPT` 显式指定 `hotkey_daemon.pyw` 绝对路径。`interject popup` 与 `interject add "…"` 永远可用。
 
 **Q：模型收到了插话却继续原方向？**
 确认 `~/.workbuddy/skills/breakin/SKILL.md` 存在（重跑 `install.py` 会写上）；再插一条更明确、更短的。

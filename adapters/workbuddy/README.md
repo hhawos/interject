@@ -242,7 +242,7 @@ rem Windows
 | --- | --- |
 | `events.log` 一直没有 `hook.fired` | 是否重启过 WorkBuddy；`settings.json` 里 `hooks` 是否还在（重跑 `install.py`）；WorkBuddy 日志（`~/.workbuddy/logs/`）里搜 `[HookExecutor] spawn` 或 `Hook` |
 | `hook.fired` 有但 `outcome` 总是 `none` | 插话没写进去（`interject list`）；或插话的会话不是主会话（看 `skip_subagent`） |
-| 按热键没反应 | `interject daemon status` 看守护是否在跑；`widget.log` 尾部看 `hotkey.daemon.ready`（已待命）、`hotkey.ignored`（WorkBuddy 不在前台）、`hotkey.daemon.register_failed`（热键冲突）；`interject daemon start` 或重开会话；兜底用 `interject popup` / `interject add` |
+| 按热键没反应 | `interject daemon status` 看守护是否在跑；`widget.log` 尾部看 `hotkey.daemon.ready`（已待命）、`hotkey.ignored`（WorkBuddy 不在前台）、`hotkey.daemon.register_failed`（热键冲突）；守护没起来时看 `hotkey.daemon.launcher.*`（`launcher.missing` 列出所有探测过的候选路径），仍找不到可用环境变量 `INTERJECT_DAEMON_SCRIPT` 显式指定 `hotkey_daemon.pyw` 绝对路径；`interject daemon start` 或重开会话；兜底用 `interject popup` / `interject add` |
 | 弹不起来 / 一按就没了 | `interject popup` 直接跑，看输出与 `widget.log` 的 `popup.tk.missing`、`popup.already_running`、`hotkey.daemon.launcher.*`；解释器缺 tkinter 时重装时换带 tkinter 的 python |
 | 模型收到插话却继续原方向 | 检查 `~/.workbuddy/skills/breakin/SKILL.md` 是否存在；模型偶尔会忽略提示词，重新插一条更明确的 |
 | `settings.json` 写失败 | 看 `~/.workbuddy/interrupt/install.log`；用 `settings.json.bak-interrupt-*` 恢复 |

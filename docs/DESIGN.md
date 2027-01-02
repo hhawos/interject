@@ -74,7 +74,7 @@
 
 ### 输入通道：随 WorkBuddy 启动的轻量驻留热键守护
 
-WorkBuddy 的 `SessionStart` hook 调用 `bin/start_hotkey_daemon.py`：检查 `daemon.pid` 与命名互斥量，守护已在跑就直接返回 0（实测 <0.2s）；否则以 `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW` 拉起 `widget/hotkey_daemon.pyw`，最多等 1s 确认 `daemon.pid` 与 `widget.log` 里的 `hotkey.daemon.ready`。守护不是后台任务工具启动的，不显示在 WorkBuddy 侧边栏，也没有系统开机自启项；旧开始菜单 `Interject 插话.lnk` 由安装器删除，避免 Explorer 与 `RegisterHotKey` 争抢同一快捷键。
+WorkBuddy 的 `SessionStart` hook 调用 `bin/start_hotkey_daemon.py`：检查 `daemon.pid` 与命名互斥量，守护已在跑就直接返回 0（实测 <0.2s）；否则按多候选解析定位 `hotkey_daemon.pyw`（`INTERJECT_DAEMON_SCRIPT` env 显式覆盖优先，其次启动器脚本目录、`interject_core` 包目录各层相邻的 `widget/`，全不命中再在 app 目录树两层深内 glob 搜索；解析自 runtime.resolve_script，`popup_script_path` 同规则走 `INTERJECT_POPUP_SCRIPT`），找不到时 `widget.log` 记 `launcher.missing` 并列出全部探测过的候选路径，找到则以 `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW` 拉起，最多等 1s 确认 `daemon.pid` 与 `widget.log` 里的 `hotkey.daemon.ready`。守护不是后台任务工具启动的，不显示在 WorkBuddy 侧边栏，也没有系统开机自启项；旧开始菜单 `Interject 插话.lnk` 由安装器删除，避免 Explorer 与 `RegisterHotKey` 争抢同一快捷键。
 
 守护的生命周期：
 
